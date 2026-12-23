@@ -305,22 +305,23 @@
                      (push (workspace-checkpoint ws) out)
                      (when (>= (fn-score) 1.0) (return-from gen))))  ; solved -> stop spending calls
                  (nreverse out))))
-      (unwind-protect
-           (progn
-             (%build-install-tools ws env)
-             (let ((root (workspace-checkpoint ws)))
-               (multiple-value-bind (node ok)
-                   (ecase policy
-                     (:best-first (tree-search root :expand #'expand :score #'score :goalp #'goalp
-                                                     :beam beam :branch branch :budget budget
-                                                     :max-depth max-depth :test 'eq :verbose verbose))
-                     (:mcts (mcts root :expand #'expand :score #'score :goalp #'goalp
-                                       :branch branch :budget budget :max-depth max-depth
-                                       :c c :test 'eq :verbose verbose)))
-                 (workspace-restore ws (snode-state node))   ; leave the winner installed for the report
-                 (when verbose (format t "~&[search-build/~(~A~)] best score ~,2F~%" policy (fn-score)))
-                 (values (and ok t) (fn-score) (reverse (build-ws-forms ws))))))
-        (%build-teardown ws)))))
+      (sb-thread:with-recursive-lock (*env-lock*)
+        (unwind-protect
+             (progn
+               (%build-install-tools ws env)
+               (let ((root (workspace-checkpoint ws)))
+                 (multiple-value-bind (node ok)
+                     (ecase policy
+                       (:best-first (tree-search root :expand #'expand :score #'score :goalp #'goalp
+                                                       :beam beam :branch branch :budget budget
+                                                       :max-depth max-depth :test 'eq :verbose verbose))
+                       (:mcts (mcts root :expand #'expand :score #'score :goalp #'goalp
+                                         :branch branch :budget budget :max-depth max-depth
+                                         :c c :test 'eq :verbose verbose)))
+                   (workspace-restore ws (snode-state node))   ; leave the winner installed for the report
+                   (when verbose (format t "~&[search-build/~(~A~)] best score ~,2F~%" policy (fn-score)))
+                   (values (and ok t) (fn-score) (reverse (build-ws-forms ws))))))
+          (%build-teardown ws))))))
 
 ;;; ---- llm-judge: a PROBABILISTIC score for NON-verifiable tasks -------------------------------
 ;;; Where there is no deterministic verifier (open/creative tasks), the score itself must come

@@ -44,9 +44,10 @@ No defun, no lambda wrapper, no prose, no markdown."
         (cond
           ((null fn) "uncompilable")
           ((null self) (%spec-test fn examples))
-          (t (let ((saved (if (fboundp self) (symbol-function self) :unbound)))
-               (unwind-protect (progn (setf (symbol-function self) fn) (%spec-test fn examples))
-                 (if (eq saved :unbound) (fmakunbound self) (setf (symbol-function self) saved)))))))))
+          (t (sb-thread:with-recursive-lock (*env-lock*)
+               (let ((saved (if (fboundp self) (symbol-function self) :unbound)))
+                 (unwind-protect (progn (setf (symbol-function self) fn) (%spec-test fn examples))
+                   (if (eq saved :unbound) (fmakunbound self) (setf (symbol-function self) saved))))))))))
 
 (defun synth-fn-form (description params &key examples tools self (model *model*) (max-tries 3)
                                               (read-package *package*))
@@ -83,21 +84,24 @@ No defun, no lambda wrapper, no prose, no markdown."
 
 (defvar *intent-cache* nil)
 (defvar *intent-cache-loaded* nil)
+(defvar *intent-cache-lock* (sb-thread:make-mutex :name "ailisp-intent-cache"))
 
 (defun %intent-cache-load ()
-  (unless *intent-cache-loaded*
-    (when (probe-file *intent-cache-file*)
-      (with-open-file (s *intent-cache-file* :if-does-not-exist nil :external-format :utf-8)
-        (when s (let ((*read-eval* nil)) (setf *intent-cache* (ignore-errors (read s nil nil)))))))
-    (setf *intent-cache-loaded* t))
-  *intent-cache*)
+  (sb-thread:with-mutex (*intent-cache-lock*)
+    (unless *intent-cache-loaded*
+      (when (probe-file *intent-cache-file*)
+        (with-open-file (s *intent-cache-file* :if-does-not-exist nil :external-format :utf-8)
+          (when s (let ((*read-eval* nil)) (setf *intent-cache* (ignore-errors (read s nil nil)))))))
+      (setf *intent-cache-loaded* t))
+    *intent-cache*))
 
 (defun %intent-cache-save ()
-  (with-open-file (s *intent-cache-file* :direction :output :if-exists :supersede
-                                         :if-does-not-exist :create :external-format :utf-8)
-    (write-line ";;;; ailisp intent cache -- frozen LLM-synthesized bodies. Commit to freeze." s)
-    (let ((*print-readably* nil) (*print-pretty* t) (*print-case* :downcase))
-      (print *intent-cache* s))))
+  (sb-thread:with-mutex (*intent-cache-lock*)
+    (with-open-file (s *intent-cache-file* :direction :output :if-exists :supersede
+                                           :if-does-not-exist :create :external-format :utf-8)
+      (write-line ";;;; ailisp intent cache -- frozen LLM-synthesized bodies. Commit to freeze." s)
+      (let ((*print-readably* nil) (*print-pretty* t) (*print-case* :downcase))
+        (print *intent-cache* s)))))
 
 (defun intent-expand (self params description examples tools)
   "Macro helper: return the verified body form for DESCRIPTION -- from cache, else
@@ -111,7 +115,8 @@ No defun, no lambda wrapper, no prose, no markdown."
           (unless ok
             (error "intent: could not synthesize ~S (~A). Is *model* set / hiai-core up?"
                    description reason))
-          (push (cons key body) *intent-cache*)
+          (sb-thread:with-mutex (*intent-cache-lock*)
+            (push (cons key body) *intent-cache*))
           (%intent-cache-save)
           body))))
 

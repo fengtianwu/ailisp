@@ -7,19 +7,42 @@
 (define-condition ai-error (error)
   ((reason :initarg :reason :reader ai-error-reason)))
 
-(defun parse-output (raw into &optional (format :json) read-package)
-  "Normalize raw model output to a lisp value. => (values value ok-p).
-   No schema   : pass raw through (free text).
-   :json string: JSON-decode + keywordize keys (structured data).
-   :sexpr str  : READ as an s-expression (tool/agent forms; tool-use = eval).
-   structured  : already a value (mock path) => pass through."
-  (cond ((null into) (values raw t))
-        ((not (stringp raw)) (values raw t))
-        ((eq format :sexpr)
-         (let ((v (ignore-errors (read-sexpr-safe raw read-package))))
-           (if v (values v t) (values nil nil))))
-        (t (let ((v (ignore-errors (%kw-keys (json-decode (%strip-fences raw))))))
-             (if v (values v t) (values nil nil))))))
+(defun %strip-think (s)
+  "Drop leading/inline <think>...</think> reasoning blocks emitted by hybrid thinking models
+   (Qwen3/4, DeepSeek-R1, QwQ) so JSON / s-expression parsers read only the final answer."
+  (let ((start (search "<think>" s :test #'char-equal)))
+    (if (null start)
+        s
+        (let ((end (search "</think>" s :start2 (+ start 7) :test #'char-equal)))
+          (if end
+              (%strip-think (concatenate 'string
+                                         (subseq s 0 start)
+                                         (subseq s (+ end 8))))
+              (subseq s 0 start))))))
+
+(defun %strip-fences (s)
+  "Drop <think>...</think> blocks and ```json ... ``` markdown fences."
+  (let* ((s (string-trim '(#\Space #\Newline #\Tab #\Return) (%strip-think s))))
+    (if (and (>= (length s) 3) (string= (subseq s 0 3) "```"))
+        (let* ((nl (position #\Newline s))
+               (body (subseq s (if nl (1+ nl) 3)))
+               (end (search "```" body :from-end t)))
+          (string-trim '(#\Space #\Newline #\Tab #\Return)
+                       (if end (subseq body 0 end) body)))
+        s)))
+
+(defun %kw-keys (x)
+  "Convert (%map \"k\" v ..) string keys to keywords, recursively, so JSON-decoded
+   model output matches ailisp's keyword-keyed %map convention."
+  (cond ((and (consp x) (sym= (car x) "%MAP"))
+         (cons '%map (loop for (k v) on (cdr x) by #'cddr
+                           append (list (if (stringp k)
+                                            (intern (string-upcase k) :keyword) k)
+                                        (%kw-keys v)))))
+        ((eq x :false) nil)     ; JSON false -> Lisp NIL (so `bool` validates & `if` works)
+        ((eq x :true) t)        ; (json-decode already yields T for true; belt & braces)
+        ((consp x) (mapcar #'%kw-keys x))
+        (t x)))
 
 (defun %normalize-py-strings (s)
   "Recovery: turn paired single-quoted tokens 'X' into \"X\" (Python-style string
@@ -49,27 +72,28 @@
             (progn (write-char (char s i) out) (incf i)))))))
 
 (defun read-sexpr-safe (s &optional read-package)
-  "READ S as one s-expression with read-time eval DISABLED (no #. injection),
-   using the ailisp readtable so [] / {} parse. Symbols intern in READ-PACKAGE
-   so they match the tool symbols passed to safe-eval. On read failure, retry once
-   with Python-style single-quote strings normalized."
+  "READ S as one s-expression with read-time eval DISABLED (no #. injection), using
+   *AILISP-DATA-READTABLE* so [] / {} parse WITHOUT exposing #L read-time synthesis on
+   untrusted model text. Symbols intern in READ-PACKAGE so they match the tool symbols
+   passed to safe-eval. On read failure, retry once with Python-style single-quote strings
+   normalized. => (values VALUE ok-p)."
   (let ((*read-eval* nil)
-        (*readtable* *ailisp-readtable*)
+        (*readtable* *ailisp-data-readtable*)
         (*package* (cond ((packagep read-package) read-package)
                          (read-package (find-package read-package))
                          (t (find-package :ailisp))))
         (body (%normalize-empty-calls (%strip-fences s))))
-    (handler-case (values (read-from-string body))
+    (handler-case (values (read-from-string body) t)
       (error ()
-        (handler-case (values (read-from-string (%normalize-py-strings body)))
-          (error () nil))))))
+        (handler-case (values (read-from-string (%normalize-py-strings body)) t)
+          (error () (values nil nil)))))))
 
 (defun %read-all-sexprs (s &optional read-package)
   "READ every s-expression in S (a model turn may contain several), safely
-   (*read-eval* nil, ailisp readtable, foo()->foo). Stops at the first unreadable
+   (*read-eval* nil, *ailisp-data-readtable*, foo()->foo). Stops at the first unreadable
    form, keeping what parsed."
   (let ((*read-eval* nil)
-        (*readtable* *ailisp-readtable*)
+        (*readtable* *ailisp-data-readtable*)
         (*package* (cond ((packagep read-package) read-package)
                          (read-package (find-package read-package))
                          (t (find-package :ailisp))))
@@ -82,29 +106,19 @@
       (error () nil))
     (nreverse forms)))
 
-(defun %kw-keys (x)
-  "Convert (%map \"k\" v ..) string keys to keywords, recursively, so JSON-decoded
-   model output matches ailisp's keyword-keyed %map convention."
-  (cond ((and (consp x) (sym= (car x) "%MAP"))
-         (cons '%map (loop for (k v) on (cdr x) by #'cddr
-                           append (list (if (stringp k)
-                                            (intern (string-upcase k) :keyword) k)
-                                        (%kw-keys v)))))
-        ((eq x :false) nil)     ; JSON false -> Lisp NIL (so `bool` validates & `if` works)
-        ((eq x :true) t)        ; (json-decode already yields T for true; belt & braces)
-        ((consp x) (mapcar #'%kw-keys x))
-        (t x)))
-
-(defun %strip-fences (s)
-  "Drop ```json ... ``` fences some models wrap JSON in."
-  (let* ((s (string-trim '(#\Space #\Newline #\Tab #\Return) s)))
-    (if (and (>= (length s) 3) (string= (subseq s 0 3) "```"))
-        (let* ((nl (position #\Newline s))
-               (body (subseq s (if nl (1+ nl) 3)))
-               (end (search "```" body :from-end t)))
-          (string-trim '(#\Space #\Newline #\Tab #\Return)
-                       (if end (subseq body 0 end) body)))
-        s)))
+(defun parse-output (raw into &optional (format :json) read-package)
+  "Normalize raw model output to a lisp value. => (values value ok-p).
+   No schema   : pass raw through (free text).
+   :json string: JSON-decode + keywordize keys (structured data).
+   :sexpr str  : READ as an s-expression (tool/agent forms; tool-use = eval).
+   structured  : already a value (mock path) => pass through."
+  (cond ((null into) (values raw t))
+        ((not (stringp raw)) (values raw t))
+        ((eq format :sexpr)
+         (multiple-value-bind (v okp) (read-sexpr-safe raw read-package)
+           (if okp (values v t) (values nil nil))))
+        (t (let ((v (ignore-errors (list (%kw-keys (json-decode (%strip-fences raw)))))))
+             (if v (values (car v) t) (values nil nil))))))
 
 (defparameter *creative-markers*
   '("写" "创意" "诗" "故事" "story" "poem" "brainstorm" "imagine" "creative")
@@ -149,10 +163,13 @@
   "Convert an ailisp value to a json-encode-friendly form (%map->alist string keys,
    keyword->name, list->array, t->true)."
   (cond ((and (consp x) (sym= (car x) "%MAP"))
-         (loop for (k v) on (cdr x) by #'cddr
-               collect (cons (string-downcase (string k)) (%jsonable v))))
+         (if (null (cdr x))
+             :emptyobj
+             (loop for (k v) on (cdr x) by #'cddr
+                   collect (cons (string-downcase (string k)) (%jsonable v)))))
         ((keywordp x) (string-downcase (symbol-name x)))
         ((eq x t) :true)
+        ((null x) :emptyarr)
         ((consp x) (mapcar #'%jsonable x))
         (t x)))
 
@@ -211,12 +228,13 @@
   "Typed layer = b2s ∘ llm ∘ s2b, with resampling: s2b inputs into messages, chat,
    then b2s onto the :into schema; on failure feed the reason back and resample (retry).
    Returns a validated value. All inputs default from *settings*; :params deep-merges.
+   :max-retries N = up to N model attempts (default 2 = one retry after a first failure).
    Tool use is agentic -> see REACT / plan-execute, not here."
   (let* ((m       (or (%setting settings :model model nil) *model*))
          (into*   (%setting settings :into into nil))
          (rp      (resolve-params (%merge-params (getf settings :params :auto) params)
                                   :into into* :prompt prompt))
-         (retries (%setting settings :max-retries max-retries 1))
+         (retries (%setting settings :max-retries max-retries 2))
          (fmt     (%setting settings :format format :json))
          (rpk     (%setting settings :read-package read-package nil))
          (ctx     (%setting settings :context context nil))

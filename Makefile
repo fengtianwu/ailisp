@@ -35,9 +35,9 @@ compose:
 demo:
 	$(SBCL) --script demo.lisp
 
-# Interactive ailisp REPL.
+# Interactive ailisp REPL (switches package + readtable at toplevel after load).
 repl:
-	$(SBCL) --load repl.lisp
+	$(SBCL) --load repl.lisp --eval '(in-package :ailisp)' --eval '(setf *readtable* ailisp:*ailisp-readtable*)'
 
 # Incremental-construction agent demo (model builds helpers bottom-up).
 build:

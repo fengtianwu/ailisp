@@ -57,4 +57,39 @@
                            {:split #f :subtasks [] :answer "b"}
                            {:split #f :subtasks [] :answer "c"}
                            {:answer "combined-bc"})))
-   :value "combined-bc"))
+   :value "combined-bc")
+
+  ;; ---- P0/P1 协议与读表回归测试 ----
+  (:name "read-sexpr-safe-blocks-nl-reader"
+   :form (multiple-value-list (read-sexpr-safe "#L\"six times seven\""))
+   :value [nil nil])
+
+  (:name "json-encode-escapes-tabs-and-controls"
+   :form (let* ((orig (format nil "a~Cb~Cc~Cd" #\Tab #\Return (code-char 1)))
+                (enc (json-encode orig)))
+           (list (null (find #\Tab enc))
+                 (null (find #\Return enc))
+                 (equal (json-decode enc) orig)))
+   :value [t t t])
+
+  (:name "s2b-empty-map-is-json-object"
+   :form (s2b '(%map) :as :json)
+   :value "{}")
+
+  (:name "mcp-match-response-skips-notifications"
+   :form (let ((frames (list '(%map "jsonrpc" "2.0" "method" "notifications/message" "params" (%map))
+                             '(%map "jsonrpc" "2.0" "id" 99 "result" "other")
+                             '(%map "jsonrpc" "2.0" "id" 2 "result" "hit"))))
+           (ailisp::%mget (ailisp::%mcp-match-response (lambda () (pop frames)) 2) "result"))
+   :value "hit")
+
+  (:name "sql-guard-allows-comments-and-semicolon-in-string"
+   :form (list (%sql-guard "-- leading comment
+SELECT 'a;b' AS x")
+               (%sql-guard "SELECT 1; DELETE FROM t")
+               (%sql-guard "SELECT load_extension('evil')"))
+   :value [nil "only a single statement is allowed" "disallowed SQLite function"])
+
+  (:name "strip-think-blocks-in-read-sexpr"
+   :form (ailisp::%read-all-sexprs "<think>Let's think (carefully) don't rush</think>(defun sq (x) (* x x)) (done (sq 5))" :ailisp/tests)
+   :value [(defun sq (x) (* x x)) (done (sq 5))]))

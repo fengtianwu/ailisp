@@ -105,6 +105,8 @@
                    (format t "~&  [synth ~(~A~)] ~:[FAILED: ~A~;ok~*~] ~S~%" name ok reason (and ok body)))
                  (when (and ok body)
                    (let ((fn (ignore-errors (eval (list* 'lambda params (list body))))))
-                     (when fn (setf (symbol-function name) fn))))
+                     (when fn
+                       (sb-thread:with-recursive-lock (*env-lock*)
+                         (setf (symbol-function name) fn)))))
                  (list params body ok)))))
       (run-graph names deps #'build :parallel parallel :verbose verbose))))

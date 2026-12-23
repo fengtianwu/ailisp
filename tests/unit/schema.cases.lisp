@@ -80,4 +80,20 @@
    :schema    {:answer string}
    :responses ({:answer "42"})
    :max-retries 3
-   :expect :ok :model-calls 1))
+   :expect :ok :model-calls 1)
+
+  ;; 默认(不给 :max-retries)现在就应重试一次:首答非法 → 次答合法 → 2 次调用。
+  ;; (旧默认 1 = 只调一次、绝不重试,与文档相悖。)
+  (:name "default-retries-once"
+   :schema    {:name string :age int}
+   :responses ("{ナ乱码}"
+               {:name "李四" :age 22})
+   :expect :ok :value {:name "李四" :age 22} :model-calls 2)
+
+  ;; 合法但为 FALSY 的解析结果不该被当成"解析失败"再触发重试:
+  ;; 模型输出 JSON false + schema bool → 应直接 :ok 得 nil,只调一次(修复前会误判 unparseable)。
+  (:name "falsy-false-is-valid-not-a-parse-failure"
+   :schema    bool
+   :responses ("false")
+   :max-retries 1
+   :expect :ok :value nil :model-calls 1))

@@ -67,4 +67,13 @@
    :tools ()
    :script ("(defun tri (n) (if (< n 1) 0 (+ n (tri (- n 1)))))"
             "(done (tri 5))")                     ; 5+4+3+2+1 = 15
-   :expect 15))
+   :expect 15)
+
+  ;; multi-form turn where defun/done omits #' (Lisp-2 fault): turn 0 aborts batch + feeds back
+  ;; instead of committing (:error ...) prematurely, so turn 1 heals and finishes cleanly.
+  (:name "multi-form-turn-heals-bare-fn-and-done-error"
+   :tools ((get_items . (lambda () '(3 4))) (sq_tool . (lambda (x) (* x x))))
+   :script ("(spec sum-all (xs) ((1 2) 3)) (defun sum-all (xs) (reduce + xs)) (done (sum-all (mapcar sq_tool (get_items))))"
+            "(defun sum-all (xs) (reduce #'+ xs)) (done (sum-all (mapcar sq_tool (get_items))))"
+            "(done (sum-all (mapcar #'sq_tool (get_items))))")
+   :expect 25))

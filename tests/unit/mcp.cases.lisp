@@ -37,4 +37,9 @@
   (:name "wrap-spec-to-tool"
    :kind :wrap
    :json "[{\"name\":\"get_weather\",\"description\":\"weather for a city\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]"
-   :expect-name "GET_WEATHER" :expect-doc "weather for a city"))
+   :expect-name "GET_WEATHER" :expect-doc "weather for a city")
+
+  ;; keyword named arguments map by parameter name regardless of schema key order.
+  (:name "args-keyword-named-out-of-order"
+   :kind :args :params ("fromCity" "toCity") :positional (:tocity "LAX" :fromcity "NYC")
+   :expect (("toCity" . "LAX") ("fromCity" . "NYC"))))

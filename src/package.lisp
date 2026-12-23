@@ -3,7 +3,7 @@
   (:use :cl)
   (:export
    ;; reader / syntax
-   #:%map #:*ailisp-readtable* #:sym=
+   #:%map #:*ailisp-readtable* #:*ailisp-data-readtable* #:sym=
    ;; schema
    #:validate #:render-schema
    ;; safe-eval

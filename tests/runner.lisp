@@ -24,7 +24,7 @@
 
 (defun read-cases-file (path)
   "Return the list of (deftestset NAME case...) forms in PATH, read as data."
-  (let ((*readtable* ailisp:*ailisp-readtable*)
+  (let ((*readtable* ailisp:*ailisp-data-readtable*)
         (*package* (find-package :ailisp/tests)))
     (with-open-file (in path :external-format :utf-8)
       (loop for form = (read in nil :eof)
@@ -76,7 +76,9 @@
 (defun run-retry-case (c)
   (let* ((schema (getf c :schema))
          (m (ailisp:make-mock-model :responses (getf c :responses)))
-         (maxr (or (getf c :max-retries) 1))
+         ;; Omit :max-retries (pass :unset) when the case doesn't set one, so a case can
+         ;; exercise ai's DEFAULT retry behavior rather than always forcing a value.
+         (maxr (if (member :max-retries c) (getf c :max-retries) :unset))
          (expect (getf c :expect))
          (want-calls (getf c :model-calls)))
     (flet ((calls-ok ()

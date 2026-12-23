@@ -182,6 +182,8 @@
       (return-from %skill-set (setf (gethash sym f) val))))
   (setf (gethash sym *skill-globals*) val))
 
+(declaim (ftype function skill-apply))
+
 (defun skill-ev (form frames)
   (cond
     ((null form) nil)

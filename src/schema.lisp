@@ -7,16 +7,10 @@
 ;;;; (validate schema value) => (values pass-p reason field)
 (in-package :ailisp)
 
+(declaim (ftype function validate))
+
 (defun %plist->alist (pl)
   (loop for (k v) on pl by #'cddr collect (cons k v)))
-
-(defun validate (schema value)
-  (cond
-    ((symbolp schema) (validate-base schema value))
-    ((and (consp schema) (sym= (car schema) "%MAP")) (validate-map schema value))
-    ((and (consp schema) (sym= (car schema) "EITHER")) (validate-either schema value))
-    ((and (consp schema) (null (cdr schema))) (validate-list (car schema) value))
-    (t (values nil :bad-schema nil))))
 
 (defun validate-base (schema value)
   (cond
@@ -59,6 +53,23 @@
           (validate (second opt) (second value))
           (values nil :bad-tag nil)))))
 
+(defun validate-list (elem-type value)
+  (unless (listp value)
+    (return-from validate-list (values nil :type-mismatch nil)))
+  (dolist (e value)
+    (multiple-value-bind (ok r) (validate elem-type e)
+      (declare (ignore r))
+      (unless ok (return-from validate-list (values nil :type-mismatch nil)))))
+  t)
+
+(defun validate (schema value)
+  (cond
+    ((symbolp schema) (validate-base schema value))
+    ((and (consp schema) (sym= (car schema) "%MAP")) (validate-map schema value))
+    ((and (consp schema) (sym= (car schema) "EITHER")) (validate-either schema value))
+    ((and (consp schema) (null (cdr schema))) (validate-list (car schema) value))
+    (t (values nil :bad-schema nil))))
+
 (defun render-schema (s)
   "Render a schema as a compact JSON-shaped hint so the model uses the exact keys."
   (cond
@@ -73,12 +84,3 @@
              (mapcar (lambda (o) (format nil "(~(~A~) ...)" (car o))) (cdr s))))
     ((and (consp s) (null (cdr s))) (format nil "[~A]" (render-schema (car s))))
     (t "<value>")))
-
-(defun validate-list (elem-type value)
-  (unless (listp value)
-    (return-from validate-list (values nil :type-mismatch nil)))
-  (dolist (e value)
-    (multiple-value-bind (ok r) (validate elem-type e)
-      (declare (ignore r))
-      (unless ok (return-from validate-list (values nil :type-mismatch nil)))))
-  t)

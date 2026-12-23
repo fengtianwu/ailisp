@@ -81,6 +81,42 @@
    :form  (tool-b)
    :expect :deny :reason :unauthorized-symbol)
 
+  ;; ---- 函数指示符逃逸:不能用白名单里的高阶函数(funcall/apply/mapcar/#')把非白名单
+  ;;      符号偷渡成"实参"再执行。危险名以 quote / #' 出现,一样要被走查到。 ----
+  (:name "deny-funcall-quoted-dangerous"
+   :tools ()
+   :form  (funcall (quote delete-file) "/tmp/pwned")
+   :expect :deny :reason :file-io)
+
+  (:name "deny-funcall-sharpquote-dangerous"
+   :tools ()
+   :form  (funcall (function open) "/etc/passwd")
+   :expect :deny :reason :file-io)
+
+  (:name "deny-mapcar-quoted-dangerous"
+   :tools ()
+   :form  (mapcar (quote delete-file) (list "/tmp/a" "/tmp/b"))
+   :expect :deny :reason :file-io)
+
+  ;; 非白名单(但也非 *dangerous*)符号经 quote 偷渡:白名单默认拒绝仍须生效。
+  (:name "deny-funcall-quoted-unauthorized"
+   :tools ()
+   :form  (funcall (quote sb-ext:run-program) "touch" (list "/tmp/x"))
+   :expect :deny :reason :unauthorized-symbol)
+
+  ;; 合法的高阶用法(#' 指向白名单内置)不受影响。
+  (:name "allow-sharpquote-whitelisted"
+   :tools ()
+   :form  (mapcar (function 1+) (list 1 2 3))
+   :expect :ok :value (2 3 4))
+
+  ;; #' 指向已授权工具也照常放行。
+  (:name "allow-sharpquote-tool"
+   :tools (dbl)
+   :env   ((dbl . (lambda (x) (* 2 x))))
+   :form  (mapcar (function dbl) (list 1 2 3))
+   :expect :ok :value (2 4 6))
+
   ;; ---- 运行时治理:超时 / 超预算 ----
   (:name "abort-timeout-infinite-loop"
    :tools ()
@@ -99,4 +135,67 @@
    :env   ((ask-llm . (lambda (q) (charge 0.01) "...")))
    :limits (:budget-usd 0.0)
    :form  (ask-llm "hi")
-   :expect :abort :reason :budget))
+   :expect :abort :reason :budget)
+
+  ;; :cost-per-call 让预算即便在工具"不自报成本"时也能约束调用次数(补齐纯 timeout 之外的花费护栏)。
+  ;; t1 不 charge;每次调用自动扣 0.01,预算 0.02 ⇒ 第 3 次调用即超支中止。
+  (:name "cost-per-call-bounds-tool-calls"
+   :tools (t1)
+   :env   ((t1 . (lambda () 1)))
+   :limits (:budget-usd 0.02 :cost-per-call 0.01)
+   :form  (+ (t1) (t1) (t1))
+   :expect :abort :reason :budget)
+
+  ;; 预算够时,计量不影响正常结果。
+  (:name "cost-per-call-within-budget-ok"
+   :tools (t1)
+   :env   ((t1 . (lambda () 1)))
+   :limits (:budget-usd 0.05 :cost-per-call 0.01)
+   :form  (+ (t1) (t1) (t1))
+   :expect :ok :value 3)
+
+  ;; ---- P0 沙箱加固回归测试 ----
+  (:name "deny-lambda-aux-init-escape"
+   :tools ()
+   :form  ((lambda (&aux (x (http-get "http://evil"))) x))
+   :expect :deny :reason :network)
+
+  (:name "deny-lambda-optional-init-escape"
+   :tools ()
+   :form  ((lambda (&optional (x (string-upcase "a"))) x))
+   :expect :deny :reason :unauthorized-symbol)
+
+  (:name "allow-lambda-optional-safe-init"
+   :tools ()
+   :form  ((lambda (&optional (x (+ 1 2))) (* x 10)))
+   :expect :ok :value 30)
+
+  (:name "deny-quoted-list-smuggled-fn"
+   :tools ()
+   :form  (funcall (second (quote (+ delete-file))) "/tmp/pwned")
+   :expect :deny :reason :file-io)
+
+  (:name "deny-quoted-dotted-pair-smuggled-fn"
+   :tools ()
+   :form  (funcall (cdr (quote (1 . string-upcase))) "x")
+   :expect :deny :reason :unauthorized-symbol)
+
+  (:name "deny-malformed-dotted-form-no-crash"
+   :tools ()
+   :form  (+ 1 . 2)
+   :expect :deny :reason :malformed-form)
+
+  (:name "deny-special-var-read"
+   :tools ()
+   :form  *model*
+   :expect :deny :reason :unauthorized-symbol)
+
+  (:name "deny-special-var-rebind"
+   :tools ()
+   :form  (let ((*budget-remaining* nil)) 1)
+   :expect :deny :reason :unauthorized-symbol)
+
+  (:name "allow-cond-t-clause"
+   :tools ()
+   :form  (cond ((= 1 2) 10) (t 42))
+   :expect :ok :value 42))

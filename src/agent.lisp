@@ -25,7 +25,7 @@ Respond with EXACTLY ONE s-expression and nothing else:~%~
   "Run a ReAct loop. TOOLS is a list of TOOL structs. Returns
    (values ANSWER N-TOOL-CALLS TRANSCRIPT); ANSWER is :max-steps-exhausted if it
    never finished."
-  (let* ((pkg (symbol-package (tool-name (first tools))))
+  (let* ((pkg (if tools (symbol-package (tool-name (first tools))) (find-package :ailisp)))
          (names (mapcar #'tool-name tools))
          (env (mapcar (lambda (tt) (cons (tool-name tt) (tool-fn tt))) tools))
          (calls 0)
@@ -43,8 +43,9 @@ Respond with EXACTLY ONE s-expression and nothing else:~%~
         (when verbose (format t "~&[step ~A] ~S~%" i step))
         (flet ((run (form)
                  (incf calls)
-                 (multiple-value-bind (status detail) (safe-eval form :tools names :env env)
-                   (setf transcript (format nil "~A~&~S => ~(~A~): ~S" transcript form status detail)))))
+                 (multiple-value-bind (status detail msg) (safe-eval form :tools names :env env)
+                   (setf transcript (format nil "~A~&~S => ~(~A~): ~S~@[ (~A)~]"
+                                            transcript form status detail msg)))))
           (cond
             ((not (consp step))
              (setf transcript (format nil "~A~&[step ~A] (unparseable model output)" transcript i)))

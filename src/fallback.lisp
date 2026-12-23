@@ -97,13 +97,15 @@ Output ONE s-expression of the form (defun ~(~A~) (params...) body). No prose, n
                         (when ok
                           (let ((fn (ignore-errors (eval (list* 'lambda params (list body))))))
                             (when fn
-                              (push (cons name (if (fboundp name) (symbol-function name) :unbound)) saved)
-                              (setf (symbol-function name) fn)
+                              (sb-thread:with-recursive-lock (*env-lock*)
+                                (push (cons name (if (fboundp name) (symbol-function name) :unbound)) saved)
+                                (setf (symbol-function name) fn))
                               (push (cons name (list params body)) built)
                               (invoke-restart 'continue))))))))))  ; else: not handled -> normal error
            (values (funcall thunk) (reverse built)))
-      (dolist (e saved)
-        (if (eq (cdr e) :unbound) (fmakunbound (car e)) (setf (symbol-function (car e)) (cdr e)))))))
+      (sb-thread:with-recursive-lock (*env-lock*)
+        (dolist (e saved)
+          (if (eq (cdr e) :unbound) (fmakunbound (car e)) (setf (symbol-function (car e)) (cdr e))))))))
 
 (defmacro with-symbol-fallback ((&rest opts) &body body)
   "Evaluate BODY with symbolic fallback active (see CALL-WITH-SYMBOL-FALLBACK). OPTS are the

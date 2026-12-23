@@ -29,10 +29,20 @@
   (let ((line (read-line (mcp-out conn) nil nil)))
     (and line (ignore-errors (json-decode line)))))
 
+(defun %mcp-match-response (read-fn req-id)
+  "Read JSON-RPC frames via READ-FN until the response whose \"id\" matches REQ-ID arrives,
+   transparently skipping interleaved server notifications (messages without an id)."
+  (loop for msg = (funcall read-fn)
+        while msg
+        for resp-id = (%mget msg "id")
+        when (and resp-id (equal resp-id req-id))
+          return msg))
+
 (defun %mcp-request (conn method params)
-  "Send a JSON-RPC request and read its response (synchronous request/response)."
-  (%mcp-send conn (%rpc-request method params (incf (mcp-id conn))))
-  (%mcp-read conn))
+  "Send a JSON-RPC request and read its matching response (skipping notifications)."
+  (let ((req-id (incf (mcp-id conn))))
+    (%mcp-send conn (%rpc-request method params req-id))
+    (%mcp-match-response (lambda () (%mcp-read conn)) req-id)))
 
 ;;; ---- lifecycle ----
 
@@ -68,15 +78,24 @@
 
 (defun %mcp-param-names (tool-spec)
   "Ordered parameter names from a tool's inputSchema.properties (object key order is preserved
-   by json-decode). Used to zip a positional ailisp call onto MCP's named arguments."
+   by json-decode). Used when zipping positional calls; keyword calls match by name."
   (let* ((schema (%mget tool-spec "inputSchema"))
          (props (and schema (%mget schema "properties"))))
     (when (and (consp props) (sym= (car props) "%MAP"))
       (loop for (k v) on (cdr props) by #'cddr collect k))))
 
-(defun %mcp-args (param-names positional)
-  "Zip POSITIONAL call args to PARAM-NAMES -> a JSON-object alist for tools/call."
-  (loop for p in param-names for a in positional collect (cons p a)))
+(defun %mcp-args (param-names call-args)
+  "Map CALL-ARGS to a JSON-object alist for tools/call.
+   Accepts EITHER keyword named arguments (:b 2 :a 1) -- resilient to arbitrary JSON-Schema
+   property ordering and optional parameters -- OR positional arguments (1 2) zipped onto
+   PARAM-NAMES."
+  (if (and (consp call-args) (keywordp (first call-args)) (evenp (length call-args)))
+      (loop for (k v) on call-args by #'cddr
+            for kname = (symbol-name k)
+            for canonical = (or (find kname param-names :test #'string-equal)
+                                (string-downcase kname))
+            collect (cons canonical v))
+      (loop for p in param-names for a in call-args collect (cons p a))))
 
 (defun %mcp-result-value (result)
   "Flatten an MCP tool result's content blocks ([{type:text,text:..}]) to a string."
@@ -89,15 +108,17 @@
 
 (defun mcp-call (conn name args-alist)
   "Invoke MCP tool NAME with ARGS-ALIST (a JSON object alist); return its text result."
-  (let ((result (%mget (%mcp-request conn "tools/call"
-                                     (list (cons "name" name)
-                                           (cons "arguments" (or args-alist :emptyobj))))
-                       "result")))
-    (%mcp-result-value result)))
+  (let* ((resp (%mcp-request conn "tools/call"
+                             (list (cons "name" name)
+                                   (cons "arguments" (or args-alist :emptyobj)))))
+         (err (and resp (%mget resp "error"))))
+    (if err
+        (format nil "mcp error: ~A" (or (%mget err "message") err))
+        (%mcp-result-value (and resp (%mget resp "result"))))))
 
 (defun mcp-tool (conn tool-spec &key (package (find-package :ailisp)))
-  "Wrap one MCP TOOL-SPEC as an ailisp TOOL: a positional call (toolname a b ...) is zipped onto
-   the tool's named parameters (inputSchema order) and sent to the server via tools/call."
+  "Wrap one MCP TOOL-SPEC as an ailisp TOOL: supports both named (:k v ...) and positional
+   (a b ...) calls, sent to the server via tools/call."
   (let ((name (%mget tool-spec "name"))
         (params (%mcp-param-names tool-spec)))
     (make-tool :name (intern (string-upcase name) package)

@@ -10,9 +10,10 @@
 (in-package :ailisp)
 
 (defun %first-sexpr-text (s)
-  "The first balanced parenthesized form in S as a substring (ignoring markdown fences /
-   prose / trailing text the model may add), or NIL. Respects strings and ; comments."
-  (let ((start (position #\( s)))
+  "The first balanced parenthesized form in S as a substring (ignoring <think>...</think> blocks,
+   markdown fences, prose, and trailing text), or NIL. Respects strings and ; comments."
+  (let* ((s (%strip-think s))
+         (start (position #\( s)))
     (when start
       (let ((depth 0) (in-str nil) (i start) (n (length s)))
         (loop while (< i n) do

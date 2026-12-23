@@ -1,8 +1,10 @@
 ;;;; ailisp safe-eval (pillar 1) -- the security substrate for tool-use = eval.
 ;;;; Two stages:
-;;;;   1. static walk: reject unauthorized / dangerous operators BEFORE running.
+;;;;   1. static walk: reject unauthorized / dangerous operators, malformed/dotted forms,
+;;;;      special-variable access/rebinding, lambda-init escapes, and quoted/vector function
+;;;;      designator smuggling BEFORE running.
 ;;;;   2. governed run: evaluate in a restricted env, bounded by timeout & budget.
-;;;; (safe-eval form &key tools env limits) => (values STATUS DETAIL)
+;;;; (safe-eval form &key tools env limits) => (values STATUS DETAIL [ERROR-MSG])
 ;;;;   STATUS in {:ok :deny :abort}; DETAIL is value (ok) or reason keyword.
 (in-package :ailisp)
 
@@ -20,7 +22,18 @@
     without discarding state. Unhandled, it is benign -- the run falls back to :abort."))
 
 (defvar *budget-remaining* nil
-  "When non-nil, remaining spend budget (USD). CHARGE decrements it.")
+  "When non-nil, remaining spend budget (USD). CHARGE decrements it. NOTE: pure computation
+   does NOT touch the budget (only CHARGE calls do) -- runaway compute is bounded by the
+   :timeout-ms guard, not this. The budget bounds SPEND: tool calls (when :cost-per-call is
+   set, see RUN-FORM) and any tool that charges its own cost.")
+
+(defvar *cost-per-call* nil
+  "When non-nil (from limits :cost-per-call), every tool invocation in the sandbox auto-charges
+   this amount, so :budget-usd bounds the NUMBER of tool calls even when tools don't self-charge.")
+
+(defvar *env-lock* (sb-thread:make-mutex :name "ailisp-safe-eval-env")
+  "Serializes GLOBAL fdefinition swaps across safe-eval, build-agent, fallback, intent, and
+   parallel synthesis. A RECURSIVE lock so nested tool/heal calls on the same thread re-acquire.")
 
 (defun charge (amount)
   "Account AMOUNT against the active budget; signal BUDGET-EXCEEDED if overdrawn."
@@ -32,24 +45,33 @@
 (defparameter *dangerous*
   '(("HTTP-GET" . :network) ("HTTP-POST" . :network) ("FETCH" . :network) ("DRAKMA" . :network)
     ("READ-FILE" . :file-io) ("WRITE-FILE" . :file-io) ("DELETE-FILE" . :file-io) ("OPEN" . :file-io)
+    ("WITH-OPEN-FILE" . :file-io) ("PROBE-FILE" . :file-io) ("RENAME-FILE" . :file-io)
     ("EVAL" . :nested-eval) ("LOAD" . :nested-eval) ("COMPILE" . :nested-eval)))
 
 (defparameter *safe-builtins*
-  '("+" "-" "*" "/" "=" "<" ">" "<=" ">=" "1+" "1-" "MIN" "MAX" "MOD" "ABS"
+  '("+" "-" "*" "/" "=" "<" ">" "<=" ">=" "1+" "1-" "MIN" "MAX" "MOD" "REM" "ABS" "EXPT" "SQRT"
     "FLOOR" "CEILING" "ROUND" "TRUNCATE" "EVENP" "ODDP" "ZEROP" "PLUSP" "MINUSP"
+    "NUMBERP" "INTEGERP" "STRINGP" "CONSP" "LISTP" "NULL" "ATOM" "EQ" "EQL" "EQUAL" "EQUALP"
+    "STRING=" "STRING-EQUAL" "CONCATENATE" "SUBSEQ" "SEARCH"
     "IF" "PROGN" "QUOTE" "LET" "LET*" "WHEN" "UNLESS" "NOT" "AND" "OR" "COND"
-    "LIST" "CONS" "CAR" "CDR" "FIRST" "REST" "SECOND" "THIRD" "NTH" "ELT" "LENGTH"
+    "LIST" "CONS" "CAR" "CDR" "CAAR" "CADR" "CDDR" "CADDR"
+    "FIRST" "REST" "SECOND" "THIRD" "FOURTH" "NTH" "ELT" "LENGTH" "LAST" "MEMBER" "ASSOC"
     "LOOP" "LAMBDA" "FUNCTION" "FUNCALL" "APPLY"
     "MAPCAR" "MAPCAN" "REDUCE" "REMOVE-IF" "REMOVE-IF-NOT" "COUNT-IF" "COUNT"
-    "FIND-IF" "POSITION-IF" "EVERY" "SOME" "REVERSE" "SORT" "APPEND" "REMOVE"))
+    "FIND" "FIND-IF" "POSITION" "POSITION-IF" "EVERY" "SOME" "REVERSE" "SORT" "APPEND" "REMOVE"))
+
+(defparameter *cl-package* (find-package :cl))
 
 (defun classify (op tools)
-  "Return a deny-reason keyword for operator OP, or NIL if allowed."
+  "Return a deny-reason keyword for operator OP, or NIL if allowed.
+   Builtins must genuinely reside in COMMON-LISP (prevents package-spoofed symbols)."
   (let* ((n (symbol-name op))
          (danger (cdr (assoc n *dangerous* :test #'string-equal))))
-    (cond ((member op tools) nil)                              ; authorized tool
-          (danger danger)                                      ; known-dangerous
-          ((member n *safe-builtins* :test #'string-equal) nil); safe builtin
+    (cond ((member op tools) nil)                              ; authorized tool (exact symbol)
+          (danger danger)                                      ; known-dangerous category
+          ((and (eq (symbol-package op) *cl-package*)
+                (member n *safe-builtins* :test #'string-equal))
+           nil)                                                ; genuine CL safe builtin
           (t :unauthorized-symbol))))                          ; everything else
 
 (defun classify-dangerous (op tools)
@@ -63,26 +85,209 @@
   "The operator-classifier WALK-CHECK uses. Default CLASSIFY (strict whitelist). Bind to
    CLASSIFY-DANGEROUS to allow unknown symbols (symbolic fallback).")
 
+(defun %proper-list-p (x)
+  "True iff X is NIL or a finite, non-circular, nil-terminated list."
+  (loop for slow = x then (cdr slow)
+        for fast = x then (cddr fast)
+        for step from 0
+        do (cond ((null fast) (return t))
+                 ((not (consp fast)) (return nil))
+                 ((null (cdr fast)) (return t))
+                 ((not (consp (cdr fast))) (return nil))
+                 ((and (> step 0) (eq slow fast)) (return nil)))))
+
+(defun %special-or-constant-var-p (sym)
+  "True if SYM is declared special, global, or constant in the host SBCL image (e.g. *MODEL*,
+   *BUDGET-REMAINING*, *PACKAGE*), so sandboxed code cannot read or dynamically rebind host state."
+  (member (sb-int:info :variable :kind sym) '(:special :global :constant)))
+
+(defun %lambda-list-keyword-p (x)
+  (and (symbolp x)
+       (eq (symbol-package x) *cl-package*)
+       (member (symbol-name x)
+               '("&OPTIONAL" "&REST" "&KEY" "&AUX" "&ALLOW-OTHER-KEYS")
+               :test #'string=)))
+
+(defun %var-symbol-p (x)
+  "True if X is a legal lexical variable binder (non-nil, non-T, non-keyword, non-special)."
+  (and (symbolp x)
+       x
+       (not (eq x t))
+       (not (keywordp x))
+       (not (%lambda-list-keyword-p x))
+       (not (%special-or-constant-var-p x))))
+
+(defun %designator-symbol-p (x)
+  "X is a symbol that could name a callable -- i.e. a latent call when used as a function
+   DESIGNATOR (quoted, in data/vectors, or via #'). NIL / T / keywords are self-evaluating
+   data, never a dangerous fn name, so they are excluded."
+  (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
+
+(declaim (ftype function walk-check))
+
 (defun walk-list (forms tools)
+  "Walk a proper list of FORMS; return :MALFORMED-FORM if FORMS is a dotted/circular list."
+  (unless (%proper-list-p forms)
+    (return-from walk-list :malformed-form))
   (dolist (f forms nil)
-    (let ((r (walk-check f tools))) (when r (return-from walk-list r)))))
+    (let ((r (walk-check f tools)))
+      (when r (return-from walk-list r)))))
+
+(defun %walk-quoted (datum tools &optional (depth 0))
+  "Inspect quoted/literal data (cons trees, dotted pairs, vectors) so no unauthorized function
+   designator symbol can be smuggled inside '(+ delete-file), '(1 . open), or #(run-program)
+   and extracted at runtime via SECOND/CDR/ELT into FUNCALL/APPLY/MAPCAR."
+  (when (> depth 256)
+    (return-from %walk-quoted :malformed-form))
+  (cond
+    ((%designator-symbol-p datum)
+     (funcall *classify-fn* datum tools))
+    ((consp datum)
+     (or (%walk-quoted (car datum) tools (1+ depth))
+         (%walk-quoted (cdr datum) tools (1+ depth))))
+    ((and (vectorp datum) (not (stringp datum)))
+     (loop for el across datum
+           for r = (%walk-quoted el tools (1+ depth))
+           when r return r))
+    (t nil)))
+
+(defun %walk-lambda-list (arglist tools)
+  "Validate a LAMBDA parameter list and walk any &optional / &key / &aux init-forms."
+  (unless (%proper-list-p arglist)
+    (return-from %walk-lambda-list :malformed-form))
+  (let ((mode :required))
+    (dolist (item arglist nil)
+      (cond
+        ((%lambda-list-keyword-p item)
+         (setf mode (intern (subseq (symbol-name item) 1) :keyword)))
+        ((symbolp item)
+         (unless (%var-symbol-p item)
+           (return-from %walk-lambda-list
+             (if (and item (not (eq item t)) (not (keywordp item))
+                      (%special-or-constant-var-p item))
+                 :unauthorized-symbol
+                 :malformed-form))))
+        ((consp item)
+         ;; Compound param specs (var [init [svar]]) are only valid in &optional / &key / &aux.
+         (unless (and (member mode '(:optional :key :aux))
+                      (%proper-list-p item)
+                      (<= 1 (length item) 3))
+           (return-from %walk-lambda-list :malformed-form))
+         (let* ((var-spec (first item))
+                (var-ok (if (and (eq mode :key) (consp var-spec))
+                            (and (%proper-list-p var-spec)
+                                 (= (length var-spec) 2)
+                                 (symbolp (first var-spec))
+                                 (%var-symbol-p (second var-spec)))
+                            (%var-symbol-p var-spec)))
+                (svar-ok (or (< (length item) 3) (%var-symbol-p (third item)))))
+           (unless (and var-ok svar-ok)
+             (return-from %walk-lambda-list :malformed-form))
+           (when (>= (length item) 2)
+             (let ((r (walk-check (second item) tools)))
+               (when r (return-from %walk-lambda-list r))))))
+        (t (return-from %walk-lambda-list :malformed-form))))))
+
+(defun %walk-let-bindings (bindings tools)
+  "Validate LET / LET* bindings and walk every init-form."
+  (unless (%proper-list-p bindings)
+    (return-from %walk-let-bindings :malformed-form))
+  (dolist (b bindings nil)
+    (cond
+      ((symbolp b)
+       (unless (%var-symbol-p b)
+         (return-from %walk-let-bindings
+           (if (and b (not (eq b t)) (not (keywordp b)) (%special-or-constant-var-p b))
+               :unauthorized-symbol
+               :malformed-form))))
+      ((consp b)
+       (unless (and (%proper-list-p b) (<= 1 (length b) 2))
+         (return-from %walk-let-bindings :malformed-form))
+       (let ((v (first b)))
+         (unless (%var-symbol-p v)
+           (return-from %walk-let-bindings
+             (if (and (symbolp v) v (not (eq v t)) (not (keywordp v))
+                      (%special-or-constant-var-p v))
+                 :unauthorized-symbol
+                 :malformed-form))))
+       (when (= (length b) 2)
+         (let ((r (walk-check (second b) tools)))
+           (when r (return-from %walk-let-bindings r)))))
+      (t (return-from %walk-let-bindings :malformed-form)))))
+
+(defun %walk-cond-clauses (clauses tools)
+  "Walk COND clauses ((test body...) ...); test is an expression, so (t ...) is legal."
+  (unless (%proper-list-p clauses)
+    (return-from %walk-cond-clauses :malformed-form))
+  (dolist (cl clauses nil)
+    (unless (and (consp cl) (%proper-list-p cl))
+      (return-from %walk-cond-clauses :malformed-form))
+    (let ((r (walk-list cl tools)))
+      (when r (return-from %walk-cond-clauses r)))))
 
 (defun walk-check (form tools)
-  "Depth-first; return the first deny-reason found, or NIL. Understands binding
-   forms (lambda/let) so parameter/variable names aren't treated as calls."
-  (when (consp form)
-    (let ((op (car form)))
-      (cond
-        ((and (symbolp op) (string-equal (symbol-name op) "LAMBDA"))
-         (return-from walk-check (walk-list (cddr form) tools)))     ; skip arglist, walk body
-        ((and (symbolp op) (member (symbol-name op) '("LET" "LET*") :test #'string-equal))
-         (return-from walk-check                                     ; walk inits + body, not var names
-           (or (walk-list (mapcar (lambda (b) (and (consp b) (cadr b))) (cadr form)) tools)
-               (walk-list (cddr form) tools))))
-        ((symbolp op)
-         (return-from walk-check (or (funcall *classify-fn* op tools) (walk-list (cdr form) tools))))
-        (t (return-from walk-check (walk-list form tools))))))      ; op is itself a form
-  nil)
+  "Depth-first static check; return the first deny-reason keyword found, or NIL."
+  (cond
+    ;; Prevent reading host special/global variables (*model*, *budget-remaining*, etc.)
+    ((and (symbolp form) form (not (eq form t)) (not (keywordp form)))
+     (if (%special-or-constant-var-p form) :unauthorized-symbol nil))
+    ;; Prevent vector literals from smuggling unauthorized function designators
+    ((and (vectorp form) (not (stringp form)))
+     (%walk-quoted form tools))
+    ((consp form)
+     (unless (%proper-list-p form)
+       (return-from walk-check :malformed-form))
+     (let ((op (car form)))
+       (cond
+         ((and (symbolp op) (eq (symbol-package op) *cl-package*)
+               (string-equal (symbol-name op) "LAMBDA"))
+          (unless (>= (length form) 2)
+            (return-from walk-check :malformed-form))
+          (or (%walk-lambda-list (cadr form) tools)
+              (walk-list (cddr form) tools)))
+         ((and (symbolp op) (eq (symbol-package op) *cl-package*)
+               (member (symbol-name op) '("LET" "LET*") :test #'string-equal))
+          (unless (>= (length form) 2)
+            (return-from walk-check :malformed-form))
+          (or (%walk-let-bindings (cadr form) tools)
+              (walk-list (cddr form) tools)))
+         ((and (symbolp op) (eq (symbol-package op) *cl-package*)
+               (string-equal (symbol-name op) "COND"))
+          (%walk-cond-clauses (cdr form) tools))
+         ;; #'X -- a function reference is a latent call: classify X or walk #'(lambda ...).
+         ((and (symbolp op) (eq (symbol-package op) *cl-package*)
+               (string-equal (symbol-name op) "FUNCTION"))
+          (unless (= (length form) 2)
+            (return-from walk-check :malformed-form))
+          (let ((f (cadr form)))
+            (cond ((consp f) (walk-check f tools))
+                  ((%designator-symbol-p f) (funcall *classify-fn* f tools))
+                  (t :malformed-form))))
+         ;; 'X -- inspect ALL symbols inside quoted data (atoms, lists, dotted pairs, vectors)
+         ;; so function designators cannot be hidden inside compound quoted structures.
+         ((and (symbolp op) (eq (symbol-package op) *cl-package*)
+               (string-equal (symbol-name op) "QUOTE"))
+          (unless (= (length form) 2)
+            (return-from walk-check :malformed-form))
+          (%walk-quoted (cadr form) tools))
+         ;; ((lambda (...) ...) args...) -- walk both operator lambda and arguments.
+         ((and (consp op) (symbolp (car op)) (eq (symbol-package (car op)) *cl-package*)
+               (string-equal (symbol-name (car op)) "LAMBDA"))
+          (or (walk-check op tools)
+              (walk-list (cdr form) tools)))
+         ((symbolp op)
+          (or (funcall *classify-fn* op tools)
+              (walk-list (cdr form) tools)))
+         ;; Non-symbol, non-lambda in operator position like (1 2) is not a valid CL form.
+         (t :malformed-form))))
+    (t nil)))
+
+(defun %maybe-metered (fn)
+  "When *COST-PER-CALL* is set, wrap FN so each invocation charges it against the budget
+   (so :budget-usd bounds the tool-call count); otherwise FN unchanged."
+  (if *cost-per-call*
+      (lambda (&rest args) (charge *cost-per-call*) (apply fn args))
+      fn))
 
 (defun %install-env (env tools)
   "Bind tool symbols to their fns (stubbing tools not in ENV). Return saved alist."
@@ -93,7 +298,7 @@
       (dolist (e all)
         (let ((sym (car e)))
           (push (cons sym (if (fboundp sym) (symbol-function sym) :unbound)) saved)
-          (setf (symbol-function sym) (cdr e))))
+          (setf (symbol-function sym) (%maybe-metered (cdr e)))))
       saved)))
 
 (defun %restore-env (saved)
@@ -109,8 +314,7 @@
      USE-VALUE  (v)        -- substitute V as the result,
      SKIP       ()         -- abandon the form, result NIL.
    With NO handler installed, SIGNAL returns and we fall back to (:abort :eval-error msg)
-   -- the historical contract, so plain safe-eval callers (react/build) are unaffected.
-   This separates error SIGNALLING (here) from recovery POLICY (the caller's handler)."
+   -- the historical contract, so plain safe-eval callers (react/build) are unaffected."
   (handler-case
       (values :ok (if tmo (sb-ext:with-timeout (/ tmo 1000.0) (eval form)) (eval form)))
     (budget-exceeded () (values :abort :budget))
@@ -135,16 +339,19 @@
 
 (defun run-form (form env tools limits)
   (let ((*budget-remaining* (getf limits :budget-usd))
+        (*cost-per-call* (getf limits :cost-per-call))
         (tmo (getf limits :timeout-ms))
         (saved nil))
-    (unwind-protect
-         (progn
-           (setf saved (%install-env env tools))
-           (eval-with-restarts form tools tmo))   ; env stays installed across heals/retries
-      (%restore-env saved))))
+    (sb-thread:with-recursive-lock (*env-lock*)
+      (unwind-protect
+           (progn
+             (setf saved (%install-env env tools))
+             (eval-with-restarts form tools tmo))   ; env stays installed across heals/retries
+        (%restore-env saved)))))
 
 (defun safe-eval (form &key tools env limits)
-  (let ((reason (walk-check form tools)))
+  (let ((reason (handler-case (walk-check form tools)
+                  (error () :malformed-form))))
     (if reason
         (values :deny reason)
         (run-form form env tools limits))))
