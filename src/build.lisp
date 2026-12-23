@@ -15,6 +15,17 @@
 ;;;; agent = REPL, tool-use = eval. One spec serves both directions (stub up, test down).
 (in-package :ailisp)
 
+(defun %unquote-literal (x)
+  "Normalize idiomatic Lisp data constructors models often write inside SPEC examples:
+   '(1 2 3) -> (1 2 3) and (list 1 2 3) -> (1 2 3), recursively."
+  (cond
+    ((not (consp x)) x)
+    ((and (symbolp (car x)) (string-equal (symbol-name (car x)) "QUOTE") (= (length x) 2))
+     (second x))
+    ((and (symbolp (car x)) (string-equal (symbol-name (car x)) "LIST"))
+     (mapcar #'%unquote-literal (cdr x)))
+    (t (mapcar #'%unquote-literal x))))
+
 (defun %literalp (x)
   "T if X is concrete data a spec can actually test against / return -- NOT a bare symbol
    like a parameter name or a type name (LST, NUMBER), which models sometimes emit."
@@ -27,13 +38,15 @@
 
 (defun %clean-examples (examples)
   "Keep only well-formed examples (ARGS-LIST EXPECTED) whose inputs AND output are concrete
-   literal data, so a stray type-signature example (e.g. ((lst) number)) can't poison the
-   stub's fallback value or reject a correct implementation during %spec-test."
-  (remove-if-not (lambda (ex)
-                   (and (consp ex) (= (length ex) 2)
-                        (listp (first ex)) (every #'%literalp (first ex))
-                        (%literalp (second ex))))
-                 examples))
+   literal data (normalizing '(...) / (list ...) wrappers first), so a stray type-signature
+   example (e.g. ((lst) number)) can't poison the stub or reject a correct implementation."
+  (let ((out '()))
+    (dolist (ex examples (nreverse out))
+      (when (and (consp ex) (= (length ex) 2) (listp (first ex)))
+        (let ((ins (mapcar #'%unquote-literal (first ex)))
+              (want (%unquote-literal (second ex))))
+          (when (and (every #'%literalp ins) (%literalp want))
+            (push (list ins want) out)))))))
 
 (defun %spec-stub (examples)
   "A canned helper built from input->output EXAMPLES (each (ARGS-LIST EXPECTED)).
@@ -60,14 +73,14 @@
         (return (format nil "(~{~S~^ ~}) => ~S, expected ~S" args got want))))))
 
 (defun %build-prompt (task tooldocs entries implemented notes)
-  (format nil "TASK: ~A~%~%TOOLS (call by name):~%~A~%HELPERS:~%~A~%~AOutput ONE s-expression this turn:~%~
+  (format nil "TASK: ~A~%~%TOOLS (call by name):~%~A~%HELPERS:~%~A~%Output ONE s-expression this turn:~%~
   (spec name (args) ((in...) out) ...)   declare a helper by CONCRETE examples, e.g.~%~
                                          (spec sq (x) ((3) 9) ((4) 16)) -- real values, never type/param names~%~
   (verify EXPR)                          dry-run EXPR through stubs/impls; checks wiring (no commit)~%~
   (defun name (args) body)               implement a helper (if it has a spec, it must pass its examples)~%~
   (done EXPR)                            the final expression that computes the answer~%~
 Recommended: spec the helpers you need, (verify ...) the final wiring, implement each (defun), then (done ...).~%~
-You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,length,... No prose."
+You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,length,... No prose.~A"
           task tooldocs
           (if entries
               (format nil "~{~A~%~}"
@@ -75,8 +88,10 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
                             collect (format nil "  ~A   [~A]" sig
                                             (if (member name implemented) "implemented" "spec/stub"))))
               "  (none)")
-          (if notes (format nil "FEEDBACK:~%~{  ~A~%~}~%"
-                            (reverse (subseq notes 0 (min 3 (length notes))))) "")))
+          (if notes
+              (format nil "~%~%FEEDBACK (follow this for your NEXT s-expression -- do NOT repeat completed or rejected specs):~%~{  - ~A~%~}"
+                      (reverse (subseq notes 0 (min 3 (length notes)))))
+              "")))
 
 (defparameter *hof-fn-arg1*
   '("MAPCAR" "MAPCAN" "REDUCE" "REMOVE-IF" "REMOVE-IF-NOT" "COUNT-IF"
@@ -103,12 +118,19 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
                  for h = (%bare-hof-fn-hint sub allowed)
                  when h return h))))))
 
-(defun %workspace-define (name params body names &optional examples)
+(defun %mentions-symbol-p (form syms)
+  "True if any symbol in SYMS appears anywhere in FORM."
+  (cond ((symbolp form) (and (member form syms :test #'eq) t))
+        ((consp form) (or (%mentions-symbol-p (car form) syms)
+                          (%mentions-symbol-p (cdr form) syms)))
+        (t nil)))
+
+(defun %workspace-define (name params body names &optional examples tools)
   "Eval-check and define a helper into the live workspace. Returns (values ok reason
-   saved-cell). Refuses to shadow builtins/dangerous; walk-checks the body; if EXAMPLES
-   are given (the helper's spec), the impl must pass them all before it is installed."
+   saved-cell). Refuses to shadow builtins/dangerous; normalizes Lisp-1 HOF args; walk-checks
+   the body; if EXAMPLES are given (the helper's spec), the impl must pass them all."
   (let* ((allowed (cons name names))
-         (lam (list* 'lambda params body))
+         (lam (%normalize-hof-fns (list* 'lambda params body) allowed))
          (deny (walk-check lam allowed)))
     (cond
       ((or (member (symbol-name name) *safe-builtins* :test #'string-equal)
@@ -122,8 +144,12 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
              ((null fn) (values nil :uncompilable nil))
              ((and examples (%spec-test fn examples))
               (let ((fail (%spec-test fn examples))
-                    (hint (%bare-hof-fn-hint lam allowed)))
-                (values nil (format nil "spec failed: ~A~@[ (~A)~]" fail hint) nil)))
+                    (hint (%bare-hof-fn-hint lam allowed))
+                    (uses-tools (and tools (%mentions-symbol-p body tools))))
+                (values nil
+                        (format nil "spec failed: ~A~@[ (~A)~]~@[ -- NOTE: ~(~A~) calls external tools whose data you cannot guess in a spec; abandon ~(~A~) and call tools directly in (done EXPR)~]"
+                                fail hint (and uses-tools name) (and uses-tools name))
+                        nil)))
              (t (let ((cell (cons name (if (fboundp name) (symbol-function name) :unbound))))
                   (sb-thread:with-recursive-lock (*env-lock*)
                     (setf (symbol-function name) fn))
@@ -137,7 +163,7 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
 ;;; is the set of names this session installed (the checkpointable set); `forms` accumulates the
 ;;; accepted source forms (the built program).
 (defstruct build-ws
-  pkg (names '()) (specs '()) (implemented '()) (entries '()) (notes '())
+  pkg (tools '()) (names '()) (specs '()) (nospec '()) (implemented '()) (entries '()) (notes '())
   (saved '()) (defined '()) (forms '()))
 
 (defun %ws-note (ws fmt &rest args)
@@ -157,12 +183,16 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
     ;; (done EXPR) -- finalize ONLY if all spec'd stubs are implemented and EXPR evaluates cleanly;
     ;; otherwise record feedback and let the agent self-heal on the next turn.
     ((sym= (car step) "DONE")
-     (let* ((expr (second step))
-            (allowed (build-ws-names ws))
+     (let* ((allowed (build-ws-names ws))
+            (expr (%normalize-hof-fns (second step) allowed))
             (reason (walk-check expr allowed))
-            (hint (%bare-hof-fn-hint expr allowed))
-            (stubs (set-difference (mapcar #'car (build-ws-specs ws))
-                                   (build-ws-implemented ws) :test #'eq)))
+            (hint (%bare-hof-fn-hint (second step) allowed))
+            (all-stubs (set-difference (mapcar #'car (build-ws-specs ws))
+                                       (build-ws-implemented ws) :test #'eq))
+            ;; Only block (done EXPR) on unimplemented stubs referenced by EXPR or implemented defuns.
+            (live-code (cons expr (remove-if-not (lambda (f) (and (consp f) (eq (car f) 'defun)))
+                                                 (build-ws-forms ws))))
+            (stubs (remove-if-not (lambda (s) (%mentions-symbol-p live-code (list s))) all-stubs)))
        (cond
          (stubs
           (%ws-note ws "cannot (done) yet -- still unimplemented: ~{~(~A~)~^ ~}" stubs)
@@ -184,6 +214,13 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
        (let ((examples (%clean-examples examples))    ; drop type-signature pseudo-examples
              (existing (assoc name (build-ws-specs ws) :test #'eq)))
          (cond
+           ((member name (build-ws-tools ws) :test #'eq)
+            (%ws-note ws "~(~A~) is already a provided TOOL -- call it directly, do NOT spec/defun it" name)
+            (values :rejected :shadow-refused))
+           ((member name (build-ws-nospec ws) :test #'eq)
+            (%ws-note ws "do NOT use (spec ~(~A~) ...) -- write (defun ~(~A~) ~(~A~) ...) or (done EXPR) directly"
+                      name name params)
+            (values :rejected :duplicate-spec))
            ((or (member (symbol-name name) *safe-builtins* :test #'string-equal)
                 (assoc (symbol-name name) *dangerous* :test #'string-equal))
             (%ws-note ws "spec ~(~A~) refused (shadows builtin)" name)
@@ -192,9 +229,15 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
             (%ws-note ws "spec ~(~A~) ignored: give CONCRETE examples e.g. ((3) 9)" name)
             (values :rejected :bad-examples))
            (existing
-            (setf (cdr existing) examples
-                  (symbol-function name) (%spec-stub examples))
-            (%ws-note ws "~(~A~) is ALREADY spec'd -- do NOT re-spec it; write (defun ~(~A~) ~(~A~) ...) next"
+            ;; Re-spec'ing an already-spec'd helper means the model is stuck trying to guess/fix
+            ;; spec examples instead of implementing code: drop and lock out the stub spec so it
+            ;; proceeds directly with (defun ...) or (done EXPR).
+            (setf (build-ws-specs ws) (remove existing (build-ws-specs ws) :test #'eq)
+                  (build-ws-entries ws) (remove name (build-ws-entries ws) :key #'car :test #'eq)
+                  (build-ws-names ws) (remove name (build-ws-names ws) :test #'eq))
+            (pushnew name (build-ws-nospec ws) :test #'eq)
+            (when (fboundp name) (fmakunbound name))
+            (%ws-note ws "dropped spec for ~(~A~) -- STOP outputting (spec ...); output (defun ~(~A~) ~(~A~) BODY) or (done EXPR) now"
                       name name params)
             (values :rejected :duplicate-spec))
            (t (push (cons name examples) (build-ws-specs ws))
@@ -205,17 +248,18 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
               (pushnew name (build-ws-defined ws) :test #'eq)
               (push (list* 'spec name params examples) (build-ws-forms ws))
               (%ws-entry ws name params)
-              (%ws-note ws "spec'd ~(~A~) (~A example~:p); stub installed"
-                        name (length examples))
+              (%ws-note ws "spec'd ~(~A~) (~A example~:p); stub installed -- next write (defun ~(~A~) ~(~A~) ...)"
+                        name (length examples) name params)
               (values nil nil))))))
     ;; (verify EXPR) -- dry-run through stubs/impls; report wiring, don't commit.
     ((and (sym= (car step) "VERIFY") (>= (length step) 2))
      (let* ((allowed (build-ws-names ws))
-            (reason (walk-check (second step) allowed))
+            (vexpr (%normalize-hof-fns (second step) allowed))
+            (reason (walk-check vexpr allowed))
             (hint (%bare-hof-fn-hint (second step) allowed)))
        (if reason
            (%ws-note ws "verify denied: ~(~A~)~@[ (~A)~]" reason hint)
-           (let ((val (handler-case (sb-ext:with-timeout 3 (eval (second step)))
+           (let ((val (handler-case (sb-ext:with-timeout 3 (eval vexpr))
                         (error (e) (list :error (princ-to-string e)))))
                  (stubs (set-difference (mapcar #'car (build-ws-specs ws))
                                         (build-ws-implemented ws) :test #'eq)))
@@ -225,26 +269,31 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
     ;; (defun name (args) body) -- implement; must pass its spec if it has one.
     ((and (sym= (car step) "DEFUN") (>= (length step) 3))
      (destructuring-bind (name params &rest body) (cdr step)
-       (let ((already (member name (build-ws-implemented ws) :test #'eq)))
-         (multiple-value-bind (ok reason cell)
-             (%workspace-define name params body (build-ws-names ws)
-                                (cdr (assoc name (build-ws-specs ws) :test #'eq)))
-           (cond (ok (push cell (build-ws-saved ws))
-                     (pushnew name (build-ws-names ws))
-                     (pushnew name (build-ws-implemented ws) :test #'eq)
-                     (pushnew name (build-ws-defined ws) :test #'eq)
-                     (push (list* 'defun name params body) (build-ws-forms ws))
-                     (%ws-entry ws name params)
-                     (when verbose (format t "  defined ~(~A~)~%" name))
-                     (let ((stubs (set-difference (mapcar #'car (build-ws-specs ws))
-                                                  (build-ws-implemented ws) :test #'eq)))
-                       (if stubs
-                           (%ws-note ws "implemented ~(~A~); next implement: ~{~(~A~)~^ ~}" name stubs)
-                           (%ws-note ws "implemented ~(~A~)~:[~; (already defined)~]; now output (done EXPR) to finish"
-                                     name already)))
-                     (if already (values :rejected :duplicate-defun) (values nil nil)))
-                 (t (%ws-note ws "rejected ~(~A~): ~A" name reason)
-                    (values :rejected reason)))))))
+       (if (member name (build-ws-tools ws) :test #'eq)
+           (progn
+             (%ws-note ws "~(~A~) is already a provided TOOL -- call it directly, do NOT redefine it" name)
+             (values :rejected :shadow-refused))
+           (let ((already (member name (build-ws-implemented ws) :test #'eq)))
+             (multiple-value-bind (ok reason cell)
+                 (%workspace-define name params body (build-ws-names ws)
+                                    (cdr (assoc name (build-ws-specs ws) :test #'eq))
+                                    (build-ws-tools ws))
+               (cond (ok (push cell (build-ws-saved ws))
+                         (pushnew name (build-ws-names ws))
+                         (pushnew name (build-ws-implemented ws) :test #'eq)
+                         (pushnew name (build-ws-defined ws) :test #'eq)
+                         (push (list* 'defun name params body) (build-ws-forms ws))
+                         (%ws-entry ws name params)
+                         (when verbose (format t "  defined ~(~A~)~%" name))
+                         (let ((stubs (set-difference (mapcar #'car (build-ws-specs ws))
+                                                      (build-ws-implemented ws) :test #'eq)))
+                           (if stubs
+                               (%ws-note ws "implemented ~(~A~); next implement: ~{~(~A~)~^ ~}" name stubs)
+                               (%ws-note ws "implemented ~(~A~)~:[~; (already defined)~]; now output (done EXPR) to finish"
+                                         name already)))
+                         (if already (values :noop nil) (values nil nil)))
+                     (t (%ws-note ws "rejected ~(~A~): ~A" name reason)
+                        (values :rejected reason))))))))
     (t (values nil nil))))
 
 (defun workspace-checkpoint (ws)
@@ -255,6 +304,7 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
                      (build-ws-defined ws))
         :names (copy-list (build-ws-names ws))
         :specs (copy-alist (build-ws-specs ws))
+        :nospec (copy-list (build-ws-nospec ws))
         :implemented (copy-list (build-ws-implemented ws))
         :entries (copy-alist (build-ws-entries ws))
         :notes (copy-list (build-ws-notes ws))
@@ -275,6 +325,7 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
           (setf (symbol-function (car cell)) (cdr cell)))))
   (setf (build-ws-names ws) (copy-list (getf cp :names))
         (build-ws-specs ws) (copy-alist (getf cp :specs))
+        (build-ws-nospec ws) (copy-list (getf cp :nospec))
         (build-ws-implemented ws) (copy-list (getf cp :implemented))
         (build-ws-entries ws) (copy-alist (getf cp :entries))
         (build-ws-notes ws) (copy-list (getf cp :notes))
@@ -304,7 +355,7 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
   (let* ((pkg (if tools (symbol-package (tool-name (first tools))) (find-package :ailisp)))
          (env (mapcar (lambda (tt) (cons (tool-name tt) (tool-fn tt))) tools))
          (tooldocs (%build-tooldocs tools))
-         (ws (make-build-ws :pkg pkg :names (mapcar #'car env)))
+         (ws (make-build-ws :pkg pkg :tools (mapcar #'car env) :names (mapcar #'car env)))
          (stalls 0)
          (last-fail nil)
          (result :unfinished))
@@ -323,6 +374,7 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
                                       :params (list :temp temp))
                                (error () nil)))
                         (steps (and raw (%read-all-sexprs raw pkg)))
+                        (progressed nil)
                         (turn-rejected (null steps)))
                    (when verbose (format t "~&[~A] ~{~S ~}~%" i steps) (finish-output))
                    (dolist (step steps)
@@ -332,7 +384,9 @@ You may use +,-,*,/,<,>,if,let,lambda,mapcar,reduce,count-if,remove-if-not,lengt
                               (return-from done))
                              ((eq state :rejected)
                               (setf last-fail payload turn-rejected t)
-                              (return)))))               ; stop remaining forms in this batch so next turn heals
-                   (if turn-rejected (incf stalls) (setf stalls 0)))))
+                              (return))                ; stop remaining forms in this batch so next turn heals
+                             ((null state)
+                              (setf progressed t)))))
+                   (if (or turn-rejected (not progressed)) (incf stalls) (setf stalls 0)))))
              (if (eq result :unfinished) (or last-fail :unfinished) result))
         (%build-teardown ws)))))

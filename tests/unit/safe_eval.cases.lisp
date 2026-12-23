@@ -198,4 +198,17 @@
   (:name "allow-cond-t-clause"
    :tools ()
    :form  (cond ((= 1 2) 10) (t 42))
-   :expect :ok :value 42))
+   :expect :ok :value 42)
+
+  ;; Lisp-1 style bare function args to HOFs (reduce + / mapcar tool) auto-promote to #'fn,
+  ;; while unauthorized bare fns in HOF slots remain denied.
+  (:name "allow-lisp1-bare-hof-fn"
+   :tools (dbl)
+   :env   ((dbl . (lambda (x) (* 2 x))))
+   :form  (reduce + (mapcar dbl (list 1 2 3)))
+   :expect :ok :value 12)
+
+  (:name "deny-lisp1-bare-unauthorized-hof-fn"
+   :tools ()
+   :form  (mapcar delete-file (list "/tmp/a"))
+   :expect :deny :reason :file-io))

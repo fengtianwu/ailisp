@@ -199,22 +199,108 @@
         :params params))
 
 ;;; ---- OpenAI-compatible chat (hiai-core's local MLX/llama server on :8080) ----
+(defvar *hiai-url* "http://127.0.0.1:8100"
+  "Base URL of the hiai-core service (knowledge base, models, skills, tools).")
+
 (defstruct openai-model
   (url "http://127.0.0.1:8080/v1")
   (id :auto)
   (max-tokens 2048)
+  (resolved-id nil)
+  (resolved-at 0)
   (lock (sb-thread:make-mutex :name "ailisp-openai-model")))
 
+(defun %tokenize-model-tag (s)
+  "Split model name/label/path S into lowercase alphanumeric tokens for fuzzy matching."
+  (let ((tokens '()) (buf (make-string-output-stream)))
+    (flet ((flush ()
+             (let ((tok (get-output-stream-string buf)))
+               (when (plusp (length tok)) (push (string-downcase tok) tokens)))))
+      (loop for ch across (or s "") do
+        (if (alphanumericp ch)
+            (write-char ch buf)
+            (flush)))
+      (flush))
+    (nreverse tokens)))
+
+(defun %non-chat-model-id-p (id)
+  (let ((low (string-downcase (or id ""))))
+    (some (lambda (bad) (search bad low))
+          '("-tts" "tts-" "-asr" "asr-" "embed" "whisper" "breeze-tts" "omnivoice" "fishaudio"))))
+
+(defun %pick-model-id (entries &optional hiai-models-resp)
+  "Choose the active chat model ID from /v1/models ENTRIES:
+   1. Explicit `loaded: true` entry (mlx_vlm.server / LM Studio).
+   2. Best token-overlap match against hiai-core (:8100/models) `current: true` chat model.
+   3. Last local-path entry (`/...`) appended by mlx_lm.server for its CLI --model.
+   4. First non-TTS/ASR/embedding entry, else first entry, else \"default\"."
+  (when (null entries) (return-from %pick-model-id "default"))
+  ;; 1. Explicit loaded=true
+  (let ((loaded (find-if (lambda (e) (eq (%mget e "loaded") t)) entries)))
+    (when loaded (return-from %pick-model-id (%mget loaded "id"))))
+  ;; 2. Match hiai-core /models current chat model
+  (let* ((cmodels (and hiai-models-resp (%mget hiai-models-resp "chat_models")))
+         (cur-name (and hiai-models-resp (%dig hiai-models-resp "current" "chat")))
+         (cur-entry (or (find-if (lambda (cm) (eq (%mget cm "current") t)) cmodels)
+                        (and cur-name
+                             (find-if (lambda (cm) (string-equal (%mget cm "name") cur-name))
+                                      cmodels))))
+         (want-toks (and cur-entry
+                         (remove-if (lambda (tok)
+                                      (member tok '("mlx" "vlm" "moe" "coder" "chat" "text")
+                                              :test #'string=))
+                                    (remove-duplicates
+                                     (append (%tokenize-model-tag (%mget cur-entry "name"))
+                                             (%tokenize-model-tag (%mget cur-entry "label")))
+                                     :test #'string=)))))
+    (when want-toks
+      (let ((best-id nil) (best-score 0))
+        (dolist (e entries)
+          (let* ((id (%mget e "id"))
+                 (id-low (string-downcase (or id "")))
+                 (score (count-if (lambda (tok) (search tok id-low)) want-toks)))
+            (when (> score best-score)
+              (setf best-score score best-id id))))
+        (when (and best-id (>= best-score 2))
+          (return-from %pick-model-id best-id)))))
+  ;; 3. Local filesystem path entry (mlx_lm.server appends CLI --model path at the end)
+  (let ((local-paths (remove-if-not (lambda (e)
+                                      (let ((id (%mget e "id")))
+                                        (and (stringp id) (plusp (length id))
+                                             (char= (char id 0) #\/)
+                                             (not (%non-chat-model-id-p id)))))
+                                    entries)))
+    (when local-paths
+      (return-from %pick-model-id (%mget (car (last local-paths)) "id"))))
+  ;; 4. First non-TTS/ASR/embedding model
+  (let ((chat-cand (find-if-not (lambda (e) (%non-chat-model-id-p (%mget e "id"))) entries)))
+    (or (and chat-cand (%mget chat-cand "id"))
+        (%mget (first entries) "id")
+        "default")))
+
 (defun %openai-resolve-id (m)
-  "Resolve the model id to send. :auto queries /v1/models once and caches thread-safely."
+  "Resolve the model id to send. Explicit string IDs are used directly; :auto queries
+   /v1/models (+ hiai-core /models when available) with a 5-second TTL cache so switching
+   models in hiai-core takes effect automatically without restarting the Lisp session."
   (sb-thread:with-mutex ((openai-model-lock m))
     (let ((id (openai-model-id m)))
       (if (and (stringp id) (not (string-equal id "default")))
           id
-          (let* ((resp (ignore-errors
-                         (json-decode (%curl-get (concatenate 'string (openai-model-url m) "/models")))))
-                 (rid (and resp (%dig resp "data" 0 "id"))))
-            (setf (openai-model-id m) (or rid "default")))))))
+          (let ((now (get-universal-time)))
+            (if (and (openai-model-resolved-id m)
+                     (< (- now (openai-model-resolved-at m)) 5))
+                (openai-model-resolved-id m)
+                (let* ((resp (ignore-errors
+                               (json-decode (%curl-get (concatenate 'string (openai-model-url m) "/models")))))
+                       (entries (and resp (%mget resp "data")))
+                       (hiai (and entries
+                                  (not (find-if (lambda (e) (eq (%mget e "loaded") t)) entries))
+                                  (ignore-errors
+                                    (json-decode (%curl-get (concatenate 'string *hiai-url* "/models"))))))
+                       (rid (%pick-model-id entries hiai)))
+                  (setf (openai-model-resolved-id m) rid
+                        (openai-model-resolved-at m) now)
+                  rid)))))))
 
 (defvar *param-unset* '#:unset)
 (defparameter *param-map*

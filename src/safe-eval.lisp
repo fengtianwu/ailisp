@@ -62,6 +62,115 @@
 
 (defparameter *cl-package* (find-package :cl))
 
+(defparameter *hof-fn-arg1*
+  '("MAPCAR" "MAPCAN" "REDUCE" "REMOVE-IF" "REMOVE-IF-NOT" "COUNT-IF"
+    "FIND-IF" "POSITION-IF" "EVERY" "SOME" "FUNCALL" "APPLY"))
+
+(defparameter *hof-kw-fn-ops*
+  '("REDUCE" "COUNT" "COUNT-IF" "FIND" "FIND-IF" "POSITION" "POSITION-IF"
+    "REMOVE" "REMOVE-IF" "REMOVE-IF-NOT" "MEMBER" "ASSOC" "SORT"))
+
+(defun %proper-list-p (x)
+  "True iff X is NIL or a finite, non-circular, nil-terminated list."
+  (loop for slow = x then (cdr slow)
+        for fast = x then (cddr fast)
+        for step from 0
+        do (cond ((null fast) (return t))
+                 ((not (consp fast)) (return nil))
+                 ((null (cdr fast)) (return t))
+                 ((not (consp (cdr fast))) (return nil))
+                 ((and (> step 0) (eq slow fast)) (return nil)))))
+
+(defun %callable-designator-p (sym tools bound)
+  "True if bare symbol SYM in a higher-order function-designator slot should promote to #'SYM:
+   any non-lexically-bound callable/tool/dangerous symbol promotes so authorized ones work
+   Lisp-1-style and unauthorized/dangerous ones are statically denied by WALK-CHECK."
+  (and (symbolp sym) sym (not (eq sym t)) (not (keywordp sym))
+       (not (member sym bound :test #'eq))
+       (or (member sym tools :test #'eq)
+           (assoc (symbol-name sym) *dangerous* :test #'string-equal)
+           (and (fboundp sym)
+                (not (macro-function sym))
+                (not (special-operator-p sym))))))
+
+(defun %normalize-hof-fns (form tools &optional bound)
+  "Promote bare known function/tool names in higher-order function-designator slots to #'FN
+   while respecting lexical variable bindings in LAMBDA / LET / LET* and leaving QUOTE intact."
+  (if (not (and (consp form) (%proper-list-p form)))
+      form
+      (let* ((op (car form))
+             (opname (and (symbolp op) (symbol-name op))))
+        (cond
+          ((and opname (eq (symbol-package op) *cl-package*)
+                (member opname '("QUOTE" "FUNCTION") :test #'string-equal))
+           form)
+          ((and opname (eq (symbol-package op) *cl-package*)
+                (string-equal opname "LAMBDA") (>= (length form) 2)
+                (%proper-list-p (second form)))
+           (let ((b2 bound) (new-params '()))
+             (dolist (p (second form))
+               (cond
+                 ((and (symbolp p) p (not (keywordp p))
+                       (not (char= (char (symbol-name p) 0) #\&)))
+                  (push p new-params) (push p b2))
+                 ((and (consp p) (%proper-list-p p))
+                  (let* ((vspec (first p))
+                         (v (if (consp vspec) (second vspec) vspec))
+                         (init (if (>= (length p) 2)
+                                   (list (%normalize-hof-fns (second p) tools b2))
+                                   nil))
+                         (svar (if (= (length p) 3) (list (third p)) nil)))
+                    (push (list* vspec (append init svar)) new-params)
+                    (when (symbolp v) (push v b2))
+                    (when (and svar (symbolp (car svar))) (push (car svar) b2))))
+                 (t (push p new-params))))
+             (list* op (nreverse new-params)
+                    (mapcar (lambda (x) (%normalize-hof-fns x tools b2)) (cddr form)))))
+          ((and opname (eq (symbol-package op) *cl-package*)
+                (member opname '("LET" "LET*") :test #'string-equal)
+                (>= (length form) 2) (%proper-list-p (second form)))
+           (let ((seqp (string-equal opname "LET*"))
+                 (b2 bound)
+                 (new-binds '()))
+             (dolist (b (second form))
+               (cond
+                 ((symbolp b)
+                  (push b new-binds)
+                  (when seqp (push b b2)))
+                 ((and (consp b) (%proper-list-p b) (<= 1 (length b) 2))
+                  (push (if (= (length b) 2)
+                            (list (first b) (%normalize-hof-fns (second b) tools (if seqp b2 bound)))
+                            b)
+                        new-binds)
+                  (when (and seqp (symbolp (first b))) (push (first b) b2)))
+                 (t (push b new-binds))))
+             (unless seqp
+               (dolist (b (second form))
+                 (let ((v (if (consp b) (first b) b)))
+                   (when (symbolp v) (push v b2)))))
+             (list* op (nreverse new-binds)
+                    (mapcar (lambda (x) (%normalize-hof-fns x tools b2)) (cddr form)))))
+          (t
+           (let* ((norm-op (if (consp op) (%normalize-hof-fns op tools bound) op))
+                  (args (mapcar (lambda (x) (%normalize-hof-fns x tools bound)) (cdr form))))
+             ;; Position 1 function designator: (mapcar fn ...), (reduce fn ...), (funcall fn ...)
+             (when (and opname (member opname *hof-fn-arg1* :test #'string-equal)
+                        args (%callable-designator-p (first args) tools bound))
+               (setf (first args) (list 'function (first args))))
+             ;; Position 2 function designator: (sort seq pred ...)
+             (when (and opname (string-equal opname "SORT")
+                        (cdr args) (%callable-designator-p (second args) tools bound))
+               (setf (second args) (list 'function (second args))))
+             ;; Keyword :key / :test / :test-not function designators
+             (when (and opname (member opname *hof-kw-fn-ops* :test #'string-equal))
+               (loop for cell on args
+                     when (and (keywordp (car cell))
+                               (member (car cell) '(:key :test :test-not) :test #'eq)
+                               (cdr cell)
+                               (%callable-designator-p (cadr cell) tools bound))
+                       do (setf (cadr cell) (list 'function (cadr cell)))))
+             (cons norm-op args)))))))
+
 (defun classify (op tools)
   "Return a deny-reason keyword for operator OP, or NIL if allowed.
    Builtins must genuinely reside in COMMON-LISP (prevents package-spoofed symbols)."
@@ -84,17 +193,6 @@
 (defvar *classify-fn* 'classify
   "The operator-classifier WALK-CHECK uses. Default CLASSIFY (strict whitelist). Bind to
    CLASSIFY-DANGEROUS to allow unknown symbols (symbolic fallback).")
-
-(defun %proper-list-p (x)
-  "True iff X is NIL or a finite, non-circular, nil-terminated list."
-  (loop for slow = x then (cdr slow)
-        for fast = x then (cddr fast)
-        for step from 0
-        do (cond ((null fast) (return t))
-                 ((not (consp fast)) (return nil))
-                 ((null (cdr fast)) (return t))
-                 ((not (consp (cdr fast))) (return nil))
-                 ((and (> step 0) (eq slow fast)) (return nil)))))
 
 (defun %special-or-constant-var-p (sym)
   "True if SYM is declared special, global, or constant in the host SBCL image (e.g. *MODEL*,
@@ -350,8 +448,9 @@
         (%restore-env saved)))))
 
 (defun safe-eval (form &key tools env limits)
-  (let ((reason (handler-case (walk-check form tools)
-                  (error () :malformed-form))))
+  (let* ((form (%normalize-hof-fns form tools))
+         (reason (handler-case (walk-check form tools)
+                   (error () :malformed-form))))
     (if reason
         (values :deny reason)
         (run-form form env tools limits))))

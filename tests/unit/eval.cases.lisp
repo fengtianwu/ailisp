@@ -92,4 +92,18 @@ SELECT 'a;b' AS x")
 
   (:name "strip-think-blocks-in-read-sexpr"
    :form (ailisp::%read-all-sexprs "<think>Let's think (carefully) don't rush</think>(defun sq (x) (* x x)) (done (sq 5))" :ailisp/tests)
-   :value [(defun sq (x) (* x x)) (done (sq 5))]))
+   :value [(defun sq (x) (* x x)) (done (sq 5))])
+
+  ;; mlx_lm.server puts HuggingFace cached VL/TTS models before the CLI --model path; %pick-model-id
+  ;; must match hiai-core's active chat model (or loaded:true / local path), NEVER data[0] VL/TTS.
+  (:name "pick-model-id-matches-hiai-active-over-vl-cache"
+   :form (let ((entries (list '(%map "id" "mlx-community/Qwen2.5-VL-3B-Instruct-4bit")
+                              '(%map "id" "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16")
+                              '(%map "id" "/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit")))
+               (hiai '(%map "chat_models" ((%map "name" "qwen-4" "label" "MLX-VLM: Qwen4-35B" "current" :false)
+                                           (%map "name" "qwen3-coder-30b" "label" "MLX: Qwen3-Coder-30b-A3B 4bit" "current" t))
+                            "current" (%map "chat" "qwen3-coder-30b"))))
+           (list (ailisp::%pick-model-id entries hiai)
+                 (ailisp::%pick-model-id entries nil)))
+   :value ["/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"
+           "/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"]))

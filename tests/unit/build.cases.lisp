@@ -69,11 +69,20 @@
             "(done (tri 5))")                     ; 5+4+3+2+1 = 15
    :expect 15)
 
-  ;; multi-form turn where defun/done omits #' (Lisp-2 fault): turn 0 aborts batch + feeds back
-  ;; instead of committing (:error ...) prematurely, so turn 1 heals and finishes cleanly.
-  (:name "multi-form-turn-heals-bare-fn-and-done-error"
+  ;; multi-form turn where defun fails spec + premature done errors: turn 0 aborts batch + feeds
+  ;; back instead of committing (:error ...) prematurely, and Lisp-1 bare HOF fns work seamlessly.
+  (:name "multi-form-turn-heals-failed-spec-and-done-error"
    :tools ((get_items . (lambda () '(3 4))) (sq_tool . (lambda (x) (* x x))))
-   :script ("(spec sum-all (xs) ((1 2) 3)) (defun sum-all (xs) (reduce + xs)) (done (sum-all (mapcar sq_tool (get_items))))"
-            "(defun sum-all (xs) (reduce #'+ xs)) (done (sum-all (mapcar sq_tool (get_items))))"
-            "(done (sum-all (mapcar #'sq_tool (get_items))))")
+   :script ("(spec sum-all (xs) ((1 2) 3)) (defun sum-all (xs) 999) (done (sum-all (mapcar sq_tool (get_items))))"
+            "(defun sum-all (xs) (reduce + xs)) (done (/ (sum-all (mapcar sq_tool (get_items))) 0))"
+            "(done (sum-all (mapcar sq_tool (get_items))))")
+   :expect 25)
+
+  ;; spec examples written with '(...) or (list ...) are normalized, and shadowing a tool is refused.
+  (:name "spec-normalizes-list-literals-and-protects-tools"
+   :tools ((get_nums . (lambda () '(3 4))))
+   :script ("(spec get_nums () (() (1 2)))"
+            "(spec ssq (xs) (((list 1 2)) 5) (('(3 4)) 25))"
+            "(defun ssq (xs) (reduce #'+ (mapcar (lambda (x) (* x x)) xs)))"
+            "(done (ssq (get_nums)))")
    :expect 25))

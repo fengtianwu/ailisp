@@ -276,7 +276,7 @@
          (tooldocs (%build-tooldocs tools))
          (examples (%clean-examples examples))
          (namesym (intern (string-upcase (string name)) pkg))
-         (ws (make-build-ws :pkg pkg :names (mapcar #'car env))))
+         (ws (make-build-ws :pkg pkg :tools (mapcar #'car env) :names (mapcar #'car env))))
     (labels ((fn-score ()
                (if (and (fboundp namesym) examples)
                    (/ (count-if (lambda (ex)
