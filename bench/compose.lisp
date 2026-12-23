@@ -122,9 +122,13 @@
             (t (let* ((tname (%bench-mget m :tool)) (args (%bench-mget m :args))
                       (fn (cdr (assoc (and tname (string-downcase (string tname))) *compose-env*
                                       :key (lambda (s) (string-downcase (symbol-name s))) :test #'equal)))
-                      (res (if fn (or (ignore-errors
-                                       (apply fn (mapcar #'%num (if (listp args) args (list args)))))
-                                      "error")
+                      (res (if fn
+                               (handler-case
+                                   (let ((v (apply fn (mapcar #'%num (if (listp args) args (list args))))))
+                                     (cond ((eq v t) "true")
+                                           ((null v) "false")
+                                           (t v)))
+                                 (error () "error"))
                                "error: unknown tool")))
                  (setf transcript (format nil "~A~A(~{~A~^, ~}) => ~A~%" transcript tname args res))))))))
     (list :correct (and (not (eq final :none)) (compose= final (getf task :expected)))

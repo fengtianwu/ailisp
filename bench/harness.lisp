@@ -57,13 +57,8 @@
      :sig ("roll_dice" (("count" "int") ("sides" "int")) "Roll dice")
      :expect-tool "roll_dice" :expect-args (3 20))))
 
-(defun %sig-sexpr (sig)
-  (format nil "  (~A~{ ~A~})  -- ~A"
-          (first sig)
-          (mapcar (lambda (p) (format nil "~A:~A" (first p) (second p))) (second sig))
-          (third sig)))
-
-(defun %sig-json (sig)
+(defun %sig-spec (sig)
+  "Format-neutral tool signature shown identically to both s-expr and JSON conditions."
   (format nil "  ~A(~{~A~^, ~})  -- ~A"
           (first sig)
           (mapcar (lambda (p) (format nil "~A: ~A" (first p) (second p))) (second sig))
@@ -79,13 +74,24 @@
                  internal-time-units-per-second)
               *last-usage*))))
 
+(defun %param-placeholder (p)
+  "Type-accurate placeholder shared symmetrically by both s-expr and JSON templates:
+   string params show quotes (\"<city>\") so Lisp symbols aren't confused with strings."
+  (if (string-equal (second p) "string")
+      (format nil "\"<~A>\"" (first p))
+      (format nil "<~A>" (first p))))
+
 (defun run-task (task model format)
-  "Run one TASK in FORMAT (:sexpr or :json). Returns plist of metrics."
-  (let* ((sys (if (eq format :sexpr)
-                  (format nil "You may call ONE tool. Tool:~%~A~%Reply with ONLY an s-expression call like (toolname arg ...), args positional. No prose."
-                          (%sig-sexpr (getf task :sig)))
-                  (format nil "You may call ONE tool. Tool:~%~A~%Reply with ONLY JSON: {\"tool\":\"name\",\"args\":[...]}, args positional. No prose."
-                          (%sig-json (getf task :sig))))))
+  "Run one TASK in FORMAT (:sexpr or :json) with symmetric tool spec and positional shape."
+  (let* ((sig (getf task :sig))
+         (tname (first sig))
+         (placeholders (mapcar #'%param-placeholder (second sig)))
+         (spec (%sig-spec sig))
+         (sys (if (eq format :sexpr)
+                  (format nil "You may call ONE tool. Tool:~%~A~%Reply with ONLY an s-expression: (~A~{ ~A~}) -- positional values only, no parameter names, no prose."
+                          spec tname placeholders)
+                  (format nil "You may call ONE tool. Tool:~%~A~%Reply with ONLY JSON: {\"tool\":~S,\"args\":[~{~A~^, ~}]} -- positional values only, no parameter names, no prose."
+                          spec tname placeholders))))
     (multiple-value-bind (content ms tokens)
         (%timed-call model (getf task :goal) sys '(:temp 0 :max-tokens 2048))
       (multiple-value-bind (tool args ok)
@@ -123,5 +129,5 @@
         (format t "  ~10A ~7,0F% ~9,0F% ~9,1F ~9,0F~%" "json"   (pct jp) (pct jc) jt jms)
         (format t "  ~10A ~8@A ~9,0F% ~8,1F% ~8,0F%~%" "s-expr Δ" ""
                 (- (pct sc) (pct jc))                       ; correctness delta (pts)
-                (* -100.0 (/ (- st jt) jt))                 ; token savings %
-                (* -100.0 (/ (- sms jms) jms)))))))         ; latency savings %
+                (if (zerop jt) 0.0 (* -100.0 (/ (- st jt) jt)))     ; token savings %
+                (if (zerop jms) 0.0 (* -100.0 (/ (- sms jms) jms)))))))) ; latency savings %

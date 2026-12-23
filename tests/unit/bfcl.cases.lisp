@@ -69,4 +69,16 @@
   (:name "json-malformed" :format json
    :output "sure, here you go"
    :gt {"f" {"x" [1]}}
+   :expect nil)
+
+  ;; JSON null for an optional parameter ("" acceptable) counts as valid omission, not wrong.
+  (:name "json-null-optional-accepted" :format json
+   :output "{\"name\":\"math.hypot\",\"arguments\":{\"x\":4,\"y\":5,\"z\":null}}"
+   :gt {"math.hypot" {"x" [4] "y" [5] "z" ["" 0]}}
+   :expect t)
+
+  ;; JSON null for a REQUIRED parameter ("" NOT acceptable) is still rejected.
+  (:name "json-null-required-rejected" :format json
+   :output "{\"name\":\"math.hypot\",\"arguments\":{\"x\":4,\"y\":null}}"
+   :gt {"math.hypot" {"x" [4] "y" [5]}}
    :expect nil))

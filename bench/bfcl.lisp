@@ -42,15 +42,21 @@
 (defun grade-bfcl (name args gt)
   "GT = (%map \"funcname\" (%map \"param\" (acceptable...) ...)). Correct iff name
    matches and every gt param is satisfied (a value matching an acceptable, or
-   omitted when \"\" is acceptable)."
+   omitted / JSON null / Lisp nil when \"\" is acceptable)."
   (let ((gtname (first (cdr gt)))
         (gtparams (second (cdr gt))))
     (and name (string-equal (string name) (string gtname))
          (loop for (pname acc) on (cdr gtparams) by #'cddr
+               for omittable = (and (member "" acc :test #'equal) t)
                always (let ((cell (assoc (string-downcase pname) args :test #'string-equal)))
-                        (if cell
-                            (some (lambda (x) (arg= (cdr cell) x)) acc)
-                            (member "" acc :test #'equal)))))))
+                        (if (or (null cell)
+                                (and omittable
+                                     (or (eq (cdr cell) :null)
+                                         (and (null (cdr cell))
+                                              (not (member :false acc))
+                                              (not (member t acc))))))
+                            omittable
+                            (some (lambda (x) (arg= (cdr cell) x)) acc)))))))
 
 ;;; ---- prompt construction from a BFCL function spec ----
 (defun %fn-param-lines (fn)
@@ -73,9 +79,9 @@
   (let* ((name (%mget fn "name")) (desc (%mget fn "description"))
          (lines (%fn-param-lines fn)) (pnames (%fn-param-names fn)))
     (if (eq fmt :sexpr)
-        (format nil "Call this function to satisfy the user request.~%  ~A: ~A~%  parameters:~%~A~%Reply with ONLY an s-expression of this exact shape (fill in the values):~%  (~A~{ :~A <value>~})~%No prose."
+        (format nil "Call this function to satisfy the user request.~%  ~A: ~A~%  parameters:~%~A~%Reply with ONLY an s-expression in this format (omit [optional] parameters not needed):~%  (~A~{ :~A <value>~})~%No prose."
                 name desc lines name pnames)
-        (format nil "Call this function to satisfy the user request.~%  ~A: ~A~%  parameters:~%~A~%Reply with ONLY JSON of this exact shape (fill in the values):~%  {\"name\": \"~A\", \"arguments\": {~{~A~^, ~}}}~%No prose."
+        (format nil "Call this function to satisfy the user request.~%  ~A: ~A~%  parameters:~%~A~%Reply with ONLY JSON in this format (omit [optional] parameters not needed):~%  {\"name\": \"~A\", \"arguments\": {~{~A~^, ~}}}~%No prose."
                 name desc lines name (mapcar (lambda (p) (format nil "\"~A\": <value>" p)) pnames)))))
 
 (defun run-bfcl-task (q gt fmt model)
