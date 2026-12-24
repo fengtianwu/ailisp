@@ -82,7 +82,9 @@
                       (incf visited)
                       (let ((child (make-snode :state cs :score (funcall score cs)
                                                :parent node :depth (1+ (snode-depth node)))))
-                        (when (> (snode-score child) (snode-score best)) (setf best child))
+                        (when (or (> (snode-score child) (snode-score best))
+                                  (and (null (snode-state best)) (snode-state child)))
+                          (setf best child))
                         (when (and goalp (funcall goalp cs)) (setf goal child) (return))
                         (push child kids)))))
                 (when goal (return (values goal t visited)))
@@ -166,7 +168,9 @@
                                (kid (make-mnode :state cs :reward r :parent node
                                                 :depth (1+ (mnode-depth node))
                                                 :terminal (or g (>= (1+ (mnode-depth node)) max-depth)))))
-                          (when (> r (mnode-reward best)) (setf best kid))
+                          (when (or (> r (mnode-reward best))
+                                    (and (null (mnode-state best)) cs))
+                            (setf best kid))
                           (when g (setf goal kid))
                           (push kid kids)
                           (setf reward (max reward r))))))
@@ -208,6 +212,14 @@
                (error () nil))))
     (and raw (%first-sexpr-text raw))))
 
+(defun %skill-fault (source namesym name examples)
+  "Concrete diagnostic for why SOURCE scored < 1.0 (lint -> proc name check -> test verify)."
+  (or (skill-lint source)
+      (and (not (member namesym (skill-defs source)))
+           (format nil "you must define a procedure named ~A" name))
+      (skill-verify source namesym examples)
+      "it did not pass all tests"))
+
 ;;; ---- search-skill: the tree-search counterpart of WRITE-SKILL ----------------------------
 
 (defun search-skill (description &key (name "myProc") params examples
@@ -222,25 +234,31 @@
    the greedy policy can get pinned to). Returns (values SKILL-SOURCE ok score)."
   (let* ((examples (%clean-examples examples))
          (namesym (skill-intern name))
+         (seen-cands (make-hash-table :test 'equal))
          (score (lambda (state) (if (null state) 0.0 (skill-score state namesym examples))))
          (goalp (lambda (state) (and state (>= (funcall score state) 1.0))))
          (expand (lambda (state)
-                   ;; up to BRANCH candidates; deeper in the tree -> higher temperature (more
-                   ;; diverse exploration), the same rising-temp idea write-skill uses on retries.
-                   ;; Short-circuit: once a candidate already SCORES a goal, stop spending calls --
-                   ;; so an easy task the model one-shots costs 1 call, not BRANCH (search is then
-                   ;; cost-competitive with the linear write-skill, and still branches when stuck).
+                   ;; Root k=0 tries temp 0 (deterministic best shot, matching write-skill try 0)
+                   ;; and short-circuits on 1.0; sibling/deeper branches use diverse temperatures
+                   ;; (0.3..0.95) and retry once at higher temp if a sample duplicates an already-seen
+                   ;; candidate, preventing premature frontier starvation.
                    (let ((fb (and state
-                                  (format nil "~%(previous attempt scored ~,2F: ~A -- improve it)"
+                                  (format nil "~%(previous attempt:~%~A~%scored ~,2F: ~A -- fix it)"
+                                          state
                                           (funcall score state)
-                                          (or (skill-verify state namesym examples)
-                                              "it does not lint/parse"))))
+                                          (%skill-fault state namesym name examples))))
                          (out '()))
                      (block gen
                        (dotimes (k branch)
-                         (let ((cand (%skill-candidate name params description examples fb model
-                                                       (min 0.9 (+ 0.2 (* 0.3 k))))))
+                         (let* ((base-temp (if (and (null state) (zerop k))
+                                               0
+                                               (min 0.9 (+ 0.3 (* 0.35 k)))))
+                                (cand (%skill-candidate name params description examples fb model base-temp)))
+                           (when (and cand (gethash cand seen-cands))
+                             (setf cand (%skill-candidate name params description examples fb model
+                                                          (min 0.95 (+ base-temp 0.35)))))
                            (when cand
+                             (setf (gethash cand seen-cands) t)
                              (push cand out)
                              (when (>= (funcall score cand) 1.0) (return-from gen))))))
                      (nreverse out)))))

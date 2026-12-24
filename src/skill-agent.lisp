@@ -27,7 +27,18 @@
               ((char= c #\() (incf depth))
               ((char= c #\))
                (decf depth)
-               (when (zerop depth) (return-from %first-sexpr-text (subseq s start (1+ i)))))))
+               (when (zerop depth)
+                 ;; Keep any trailing unmatched ')'s (even across whitespace/newlines) so skill-lint
+                 ;; surfaces the real paren error instead of silently truncating + gaslighting retries.
+                 (loop
+                   (let ((j (1+ i)))
+                     (loop while (and (< j n)
+                                      (member (char s j) '(#\Space #\Tab #\Newline #\Return)))
+                           do (incf j))
+                     (if (and (< j n) (char= (char s j) #\)))
+                         (setf i j)
+                         (return))))
+                 (return-from %first-sexpr-text (subseq s start (1+ i)))))))
           (incf i))
         nil))))
 
@@ -64,9 +75,11 @@ Allowed operators only:~%~
   control:    if cond when unless for foreach while let setq progn~%~
   lists:      list cons car cdr nth nthelem length append reverse member~%~
   strings:    strcat sprintf substring upperCase lowerCase strlen~%~
-Loop syntax (IMPORTANT -- the variable and bounds are BARE, never wrapped in parens):~%~
-  (for i 1 n BODY..)        counts i = 1,2,..,n inclusive   [NOT (for (i 1 n) ..)]~%~
-  (foreach x lst BODY..)    binds x to each element of lst~%~
+Loop & builtin notes (IMPORTANT):~%~
+  (for i 1 n BODY..)           counts i = 1,2,..,n inclusive   [BARE var/bounds, NOT (for (i 1 n) ..)]~%~
+  (foreach x lst BODY..)       binds x to each element of lst~%~
+  (difference a b) / (sub1 x)  subtraction; (minus x) is UNARY negation (-x) only~%~
+  (sprintf nil \"%s<%d>\" b i)   1st arg of sprintf is ALWAYS dest (nil or symbol), 2nd is format string~%~
 Example: (defun sumTo (n) (let ((s 0)) (for i 1 n (setq s (plus s i))) s))~%~
 nth is 0-based, nthelem is 1-based.~%~
 Output ONLY the (defun ...) form -- no prose, no markdown, no C-style/algebraic syntax.~A"
@@ -93,8 +106,8 @@ Output ONLY the (defun ...) form -- no prose, no markdown, no C-style/algebraic 
              (src (and raw (%first-sexpr-text raw))))
         (when verbose (format t "~&[try ~A]~%~A~%" i (or src "(no form produced)")))
         (flet ((fb (fmt &rest args)
-                 (setf feedback (format nil "~%(previous attempt was wrong: ~A -- fix it)"
-                                        (apply #'format nil fmt args)))))
+                 (setf feedback (format nil "~%(previous attempt:~@[~%~A~%~]was wrong: ~A -- fix it)"
+                                        src (apply #'format nil fmt args)))))
           (cond
             ((null src) (fb "you produced no SKILL form; output exactly one (defun ...)"))
             (t (let ((lint (skill-lint src)))

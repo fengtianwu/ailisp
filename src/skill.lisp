@@ -39,7 +39,13 @@
           (loop for form = (read in nil :eof)
                 until (eq form :eof) collect form))
       (skill-error (e) (error e))
-      (error (e) (%skill-err "parse error: ~A" (princ-to-string e))))))
+      (error (e)
+        (let ((msg (princ-to-string e)))
+          (%skill-err "parse error: ~A~A"
+                      msg
+                      (if (search "unmatched close parenthesis" msg :test #'char-equal)
+                          " (your form has an extra ')' -- an inner form like FOR or LET closed with too many ')'s)"
+                          "")))))))
 
 (defun skill-intern (name)
   "The symbol an agent-supplied procedure NAME (string or symbol) reads as -- always
@@ -165,6 +171,7 @@
 
 (defvar *skill-procs*   nil "name-symbol -> (params . body) for user (defun/procedure)s.")
 (defvar *skill-globals* nil "name-symbol -> value for top-level / global setq vars.")
+(defvar *skill-exited-lets* nil "Variables bound by LET blocks that have already closed in this run.")
 (defvar *skill-specials*
   '("quote" "defun" "procedure" "let" "setq" "if" "cond" "when" "unless"
     "for" "foreach" "while" "progn" "and" "or" "sprintf" "printf" "println")
@@ -191,7 +198,13 @@
     ((keywordp form) form)
     ((symbolp form)
      (multiple-value-bind (v found) (%skill-lookup form frames)
-       (if found v (%skill-err "unbound variable: ~(~A~)" form))))
+       (if found
+           v
+           (%skill-err "unbound variable: ~(~A~)~A"
+                       form
+                       (if (member form *skill-exited-lets* :test #'eq)
+                           " (note: it WAS bound in an earlier LET that already closed -- remove the extra ')' that closed LET before this form)"
+                           "")))))
     ((atom form) form)                                    ; number, string, char
     (t (skill-apply (car form) (cdr form) frames))))
 
@@ -230,12 +243,16 @@
       ((or (string-equal name "defun") (string-equal name "procedure")) (%skill-def args))
       ((string-equal name "progn") (%skill-progn args frames))
       ((string-equal name "let")
-       (let ((frame (make-hash-table :test 'eq)))
+       (let ((frame (make-hash-table :test 'eq))
+             (bvars '()))
          (dolist (b (first args))
            (if (consp b)
-               (setf (gethash (first b) frame) (skill-ev (second b) frames))
-               (setf (gethash b frame) nil)))
-         (%skill-progn (rest args) (cons frame frames))))
+               (progn (push (first b) bvars)
+                      (setf (gethash (first b) frame) (skill-ev (second b) frames)))
+               (progn (push b bvars)
+                      (setf (gethash b frame) nil))))
+         (unwind-protect (%skill-progn (rest args) (cons frame frames))
+           (dolist (v bvars) (pushnew v *skill-exited-lets* :test #'eq)))))
       ((string-equal name "setq")
        (let ((v nil))
          (loop for (var val) on args by #'cddr
@@ -285,16 +302,35 @@
              do (%skill-progn (rest args) frames))
        nil)
       ((string-equal name "sprintf")                        ; (sprintf dest fmt args..)
-       (let* ((dest (first args))
-              (str (%skill-fmt (skill-ev (second args) frames) (%skill-evlist (cddr args) frames))))
-         (when (and dest (symbolp dest) (not (eq dest t))) (%skill-set dest str frames))
-         str))
+       (when (< (length args) 2)
+         (%skill-err "sprintf: expected (sprintf DEST FMT ARGS..), e.g. (sprintf nil \"%s<%d>\" base i)"))
+       (let ((dest (first args)))
+         (when (or (not (symbolp dest)) (eq dest t) (keywordp dest))
+           (%skill-err "sprintf: 1st arg must be nil or a variable symbol (NOT format string ~S) -- write (sprintf nil ~S ...)"
+                       dest dest))
+         (let ((fmt (skill-ev (second args) frames)))
+           (unless (stringp fmt)
+             (%skill-err "sprintf: 2nd arg must be a format string, got ~S" fmt))
+           (let ((str (%skill-fmt fmt (%skill-evlist (cddr args) frames))))
+             (when dest (%skill-set dest str frames))
+             str))))
       ((or (string-equal name "printf") (string-equal name "println"))
        (let ((str (%skill-fmt (skill-ev (first args) frames) (%skill-evlist (rest args) frames))))
          (write-string str) (when (string-equal name "println") (terpri)) t))
-      ;; builtins (args pre-evaluated)
+      ;; builtins (args pre-evaluated; surface operator name on arity/runtime faults)
       ((gethash (string-upcase name) *skill-builtins*)
-       (apply (gethash (string-upcase name) *skill-builtins*) (%skill-evlist args frames)))
+       (let ((evargs (%skill-evlist args frames))
+             (fn (gethash (string-upcase name) *skill-builtins*)))
+         (handler-case (apply fn evargs)
+           (skill-error (e) (error e))
+           (program-error ()
+             (%skill-err "~(~A~): wrong number of arguments (got ~A)~A"
+                         name (length evargs)
+                         (if (string-equal name "minus")
+                             " -- minus is unary (-x); use (difference a b) or (sub1 x) for subtraction"
+                             "")))
+           (error (e)
+             (%skill-err "~(~A~): ~A" name (princ-to-string e))))))
       ;; user-defined procedure
       ((gethash op *skill-procs*)
        (skill-call-proc op (%skill-evlist args frames)))
@@ -307,7 +343,8 @@
    (defining any procedures), then if CALL = (NAME ARG..) call that procedure on the
    ALREADY-EVALUATED args. Returns the resulting value. Signals SKILL-ERROR on any fault."
   (let ((*skill-procs* (make-hash-table :test 'eq))
-        (*skill-globals* (make-hash-table :test 'eq)))
+        (*skill-globals* (make-hash-table :test 'eq))
+        (*skill-exited-lets* nil))
     (let ((v (%skill-progn (skill-read-all source) nil)))
       (if call (skill-call-proc (skill-intern (first call)) (rest call)) v))))
 

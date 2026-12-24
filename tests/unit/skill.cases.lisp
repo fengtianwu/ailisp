@@ -56,6 +56,15 @@
    :source "(defun oops (a) (plus a b))"
    :proc "oops" :args (1) :expect :error)
 
+  ;; calling unary minus with 2 args or sprintf without nil/symbol dest raises a clear SKILL-ERROR
+  (:name "minus-two-args-errors-clearly" :kind :run
+   :source "(defun badsub (a) (minus a 1))"
+   :proc "badsub" :args (5) :expect :error)
+
+  (:name "sprintf-missing-dest-errors-clearly" :kind :run
+   :source "(defun badfmt (x) (sprintf \"%d\" x))"
+   :proc "badfmt" :args (3) :expect :error)
+
   ;; ---- linter: parse + unknown-operator, structure-aware for binding forms ----
   (:name "lint-clean" :kind :lint
    :source "(defun tri (n) (let ((s 0)) (for i 1 n (setq s (plus s i))) s))"
@@ -90,6 +99,14 @@
    :desc "square of x" :proc "sq" :params (x) :examples (((5) 25) ((3) 9))
    :script ("(defun sq (x) (times x x))")
    :expect-ok t :calls 1)
+
+  ;; trailing unmatched ')' (even after newline) is NOT silently chopped off by %first-sexpr-text
+  (:name "write-catches-trailing-unmatched-paren" :kind :write
+   :desc "square of x" :proc "sq" :params (x) :examples (((5) 25) ((3) 9))
+   :script ("(defun sq (x) (times x x))
+)"
+            "(defun sq (x) (times x x))")
+   :expect-ok t :calls 2)
 
   ;; the model never gets it right within the budget -> failure, not a wrong answer
   (:name "write-gives-up" :kind :write
