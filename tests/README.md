@@ -1,103 +1,94 @@
-# ailisp 测试集(test-driven,先于实现)
+# ailisp 测试集与验证规范
 
-目标:**在写 M0 之前先定死验收标准。** 重点盯 §12.1 的 4 根柱子(它们才是真工程量),
-而不是 agent 逻辑那 90% 的糖/组合。也是 ailisp 区别于 Pel 的关键——**Pel 没有任何评测,我们用证据赢。**
+中文 | [English](README.en.md)
+
+目标：**用确定性单测 + 离线回放 + 跨模型基准把 4 根柱子做实**，而不是靠“肉眼看 demo”验收。这也是 ailisp 区别于 Pel 的核心工程原则——**Pel 零评测，我们用可复现的证据说话。**
+
+---
 
 ## 两个层级
 
-| 层 | 内容 | 通过标准 | 是否调模型 |
+| 层级 | 内容 | 通过标准 | 是否需要模型 / 网络 |
 |---|---|---|---|
-| **A 确定性单测** | reader、schema 校验器、safe-eval 允许/拒绝、条件恢复机制、`:params :auto` 策略、缓存键 | **精确通过**(纯函数 / 静态检查 / mock 模型) | 否 |
-| **B 能力测试** | 抽取符合 schema、检索 recall、5 大场景端到端 | **容差评分**(结构/语义/recall@k/LLM-judge) | 是(record/replay) |
+| **A 层：确定性单测** | `safe-eval` 安全边界、schema 校验/重试、readtable/JSON/模型解析、`repel` 条件恢复、`fallback`/`intent`/`nl`/`parallel`、MCP 适配器、SKILL 解释器/linter/自愈、`tree-search`/`mcts` 搜索与评分器 | **100% 精确通过**（`212/212`，纯函数 / 静态检查 / `mock-model`） | 否（纯 SBCL） |
+| **B 层：离线回放 & 实盘基准** | `record`/`replay` 录制的 live agent 流、实时 agent/RAG/SKILL/search 验证、BFCL v3 与组合性头对头基准 | 离线回放 **3/3 逐字一致**；实盘/基准汇报准确率、调用次数、token 与延迟 | 回放否；实盘/基准需 `hiai-core` |
 
-> 核心原则:**能精确测的(柱子①③④的机制、reader)绝不依赖模型**;只有"模型答得对不对"才进 B 层。
+> 核心原则：**凡是机制层能精确测的（安全沙箱、schema、条件恢复、搜索图、协议编解码、评分器）全部进入 A 层，绝不依赖外部模型**；真实模型的端到端表现通过 `record/replay` 锁定进 CI，并用实盘基准做跨模型对照。
 
-## 确定性策略(对抗不确定性)
+---
 
-模型不确定 ⇒ 测试必须可复现:
+## 确定性策略（对抗 LLM 不确定性）
 
-- **固定**:pin 模型 id+版本(如 `qwen2.5@<digest>`)、`temp 0`、固定 `seed`。
-- **record/replay**:首次跑把模型响应录进 `fixtures/`;**CI 只回放**(快、免费、不 flaky)。
-- **live 模式**(手动/nightly):真打模型、刷新 fixtures、报告 drift。
-- **断言风格**:不做精确字符串匹配。用 ① schema 一致性 ② 结构断言 ③ recall@k ④ LLM-judge(judge 也 pin 版本,谨慎用)。
+- **离线 CI 闸（`make ci`）**：`make test`（212 条确定性单测）+ `make replay`（3 条录制 live 流离线复现），零网络、零模型、秒级完成。
+- **Record / Replay（`src/replay.lisp`）**：在 `chat` 多态边界拦截；`record-model` 按 `(messages + params)` 为键把每次（请求 → 响应）录进 `tests/fixtures/*.lisp`，`replay-model` 离线按序复现（支持重试/重复键）。
+- **基准公平性口径**：
+  - `make bench`（n=16）：s-expr 与 JSON 使用完全对称的格式中性工具签名与类型占位符（`temp 0`）。
+  - `make bfcl`（真实 BFCL v3 simple，支持 `N=40` / `N=400`）：统计 completion tokens、布尔多写法等价、可选参数 `null` 公平对齐。
+  - `make compose`（19 题多步 + 控制流）：`plan-execute` vs 同模型 content-JSON 顺序工具链（布尔 `NIL` 统一回传 `"false"`）。
 
-## 目录
+---
 
-```
+## 目录与 18 个确定性测试集（总计 212 条）
+
+```text
 tests/
-  README.md                  ← 本文件(权威测试集)
-  unit/                      ← A 层确定性
-    safe_eval.cases.lisp     ← 柱子①:允许/拒绝/越权/超时/超预算(已写,见该文件)
-    schema.cases.lisp        ← 柱子③:校验器 accept/reject + 重试逻辑(已写)
-    reader.cases.lisp        ← [] {} |> _ 的读入/展开(M0 填)
-    conditions.cases.lisp    ← 柱子④:出错保态 + restart + 自愈(mock heal)(M0 填)
-    params.cases.lisp        ← :params :auto 策略映射(M1.5 填)
-  capability/                ← B 层(per-pillar)
-    retrieval.cases.lisp     ← 柱子②:recall@k ≥ 阈值(embedding 入 fixtures)
-    extraction.cases.lisp    ← 真实抽取符合 schema
-  scenarios/                 ← B 层端到端验收(S1..S5,见下)
-  bench/                     ← M7:Berkeley FCL 子集 + 自建任务集 + JSON-tool 基线对比
-  fixtures/                  ← 录制的模型响应 + pin 的 embedding(record/replay)
+  README.md                  ← 本文件（测试集总览）
+  README.en.md               ← 英文版测试集总览
+  runner.lisp                ← 统一测试运行器（run-all / deftestset）
+  unit/                      ← A 层确定性单测（18 个文件，212 条用例）
+  fixtures/                  ← B 层 record/replay 录制流（3 条 live 流）
+    react-weather.lisp       ← ReAct 工具调用完整流
+    build-ssq.lisp           ← 增量构造 build-agent 完整流（结果 = 1794）
+    solve-tcp-udp.lisp       ← 递归分治 solve 完整流
 ```
 
----
+### `tests/unit/` 明细
 
-## 柱子级验收(核心交付物)
-
-### 柱子① 受限 safe-eval(最高优先,全确定性)
-见 `unit/safe_eval.cases.lisp`。要点:
-- ALLOW:调用在 `:tools` 白名单内的函数。
-- DENY(静态 code-walk,**不调模型**):未授权符号、网络/文件 IO、嵌套 `eval`、未在工具集的函数。
-- DENY(运行时):超时(死循环)、超 `with-budget` 预算。
-- 能力范围:工具 A 授权、B 未授权 ⇒ 调 B 被拒。
-
-### 柱子③ schema 校验 + 重试
-见 `unit/schema.cases.lisp`。要点:
-- 校验器(纯函数):合规 accept;缺字段/类型错/多余字段 reject。
-- 重试(mock 模型脚本化):首答非法 → reprompt → 次答合法 → 返回;N 次仍非法 → 报 `ai-error`。
-
-### 柱子④ 条件恢复(机制全确定性)
-`unit/conditions.cases.lisp`:三步流水线第 3 步报错 ⇒ 断言前两步结果**仍在**、`self-heal` restart 可用;
-mock heal 给固定修复 ⇒ 流水线完成。
-
-### 柱子② 向量检索
-`capability/retrieval.cases.lisp`:固定 KB + 每 query 的 gold 文档;`vector-search` top-k 命中 gold,
-**recall@5 ≥ 0.8**(embedding pin 进 fixtures,确定)。
-
----
-
-## 场景级验收(S1–S5,B 层容差评分)
-
-| ID | 场景 | 关键断言 |
-|---|---|---|
-| **S1** | ReAct | "北京和上海今天哪个更热" → 调 `get-weather` 恰 2 次、以 `(done …)` 收尾、步数 ≤ 预算、答案正确 |
-| **S2** | RAG | 仅 KB 可答的问题 → `cites ⊆ gold`、答案语义正确(judge) |
-| **S3** | 反思 | 草稿违反俳句 5-7-5,改后**满足**结构(确定性可测)+ judge 认为更好 |
-| **S4** | 多 agent | `plan-campaign` 返回含 `:budget`(int)与 `:strategy`、且方案提及预算约束 |
-| **S5** | Plan-execute | 生成程序过 code-walk、执行结果正确、**计划可缓存**(复跑命中缓存不再调模型) |
+| 测试集文件 | 用例数 | 覆盖模块与验收重点 |
+|---|---:|---|
+| `safe_eval.cases.lisp` | 34 | **柱子①**：白名单放行、越权/危险符号拒绝、`lambda` `&optional`/`&key`/`&aux` init-form 逃逸拦截、`quote`/点对/向量藏函数走私拦截、畸形列表防崩溃、禁止读写宿主 special 变量、`:cl`-only builtins、Lisp-1 裸高阶函数名规整、超时与 `:cost-per-call` 预算 |
+| `eval.cases.lisp` | 28 | `{}` map 求值、`*settings*` / `with-settings` 深合并、`s2b`/`b2s`、投票/反思/多 agent/Wolfram/分治、`*ailisp-data-readtable*` 阻断 `#L`、RFC 8259 JSON 转义、MCP 跳过通知、SQL 注释/字符串安全门、`<think>` 剥离、`%pick-model-id` 活跃模型解析、`%openai-params` 正温自动种子 |
+| `skill.cases.lisp` | 25 | Cadence SKILL 求值器（递归/循环/列表/字符串/算子别名）、一元 `minus` 与 `sprintf` 首参报错、C 风格 `fn(a b)` 规范化、行级括号诊断（精准定位提前闭合的 `let` 行）、正文括号公式跳过、末尾悬空 `)` 防截断、mock 自愈闭环 |
+| `search.cases.lisp` | 15 | `tree-search`（best-first / beam）、`mcts`（UCT）、`search-skill` 瞬移与部分分保留、`workspace-checkpoint`/`workspace-restore` 可变状态瞬移、`search-build`、`llm-judge` 分数归一化与 `search-answer` |
+| `schema.cases.lisp` | 14 | **柱子③**：合规 accept、缺字段/类型错/多余字段/列表元素/either 标签 reject、mock 重试成功/耗尽报错、JSON `false`（`NIL`）合法值不误判解析失败 |
+| `bfcl.cases.lisp` | 13 | BFCL 评分器：可选参数省略/`null`、必填 `null` 拒绝、多候选值、布尔等价、逗号数组/元组、Python 单引号字符串恢复 |
+| `grade.cases.lisp` | 11 | 自建基准评分器（s-expr / JSON 正确、错误工具/参数、畸形输入、Python 无参 `foo()`、markdown 围栏） |
+| `build.cases.lisp` | 10 | 增量构造：helper 自底向上、拒绝遮蔽 builtin 与外部工具、`spec` 桩验证、列表字面量规整、多 form 失败自愈 |
+| `repel.cases.lisp` | 9 | **柱子④**：`safe-eval` 可重启 `eval-error` 条件、`retry-with`/`use-value`/`skip`、修复后重过 `walk-check`、不丢状态与最大重试上限 |
+| `fallback.cases.lisp` | 8 | L3 符号 fallback：按名合成、嵌套递归物化、样例验证重试、拒绝危险名、`max-synth` 封顶 |
+| `intent.cases.lisp` | 8 | `intent` 宏：展开期合成、递归 `fib`、白名单工具、坏例子/禁用算子/不可解析重试与耗尽报错 |
+| `mcp.cases.lisp` | 7 | MCP 适配器：`inputSchema` 参数序、位置实参映射、乱序关键字实参、文本块拼接、包装为 `tool` |
+| `parallel.cases.lisp` | 7 | AST 依赖提取、拓扑分层（链/菱形/忽略外部依赖/环检测）、并发与顺序结果等价 |
+| `nl.cases.lisp` | 6 | L4 `#L` reader 宏：直接表达式、`loop`/`reduce` 放行、不安全/不可解析重试、白名单工具 |
+| `agent.cases.lisp` | 5 | ReAct 循环：单步/多步工具调用、立即 `done`、越权调用被拒但循环存活、空工具列表保护 |
+| `params.cases.lisp` | 5 | `:params :auto` 策略：schema/tools 强制 `temp 0`、中英文创作提示 `0.7`、默认 `0.2` |
+| `replay.cases.lisp` | 4 | `record-model` / `replay-model` 单工具/多工具/直接结束往返一致性与缺失 fixture 检测 |
+| `rag.cases.lisp` | 3 | **柱子②**：`hiai-core` `/kb/search` JSON 命中解析（多条有序/空结果/单条） |
+| **合计** | **212** | **全部纯 SBCL 离线运行，`make test` 212/212 通过** |
 
 ---
 
-## 基准(M7,现在定口径)
+## 常用运行命令
 
-- **Berkeley Function-Calling Leaderboard 子集**:ailisp `safe-eval` 路径 vs JSON tool-calling 基线的工具调用准确率。
-- **自建 agent 任务集**(~20–50 题):成功率、平均工具调用数、token 成本、延迟。
-- **必报指标**:成功率 / token 成本 / 延迟,且 **ailisp(代码+eval) vs JSON function-calling 基线**并列对比。
-  这是对 Pel "零评测" 的直接超越。
+```sh
+# 离线 CI（无需模型、无网络）
+make test            # 运行全部 18 个单元测试集（212/212）
+make replay          # 离线回放 tests/fixtures/ 中的 3 条录制 live 流
+make ci              # test + replay（CI 默认闸门）
 
----
+# 实盘验证（需本地 hiai-core 在线）
+make test-live       # 基础文本 + schema 抽取
+make agent           # ReAct 工具循环
+make rag             # RAG 检索与引用
+make build           # 增量构造 agent
+make sql             # SQLite 只读查询 agent
+make mcp             # MCP stdio 子进程 + ReAct
+make skill           # Cadence SKILL 领域自愈 agent
+make search          # write-skill vs best-first vs MCTS/UCT + llm-judge
+make record          # 重新录制 live 流到 tests/fixtures/
 
-## 运行(M0 后填实现)
-
+# 跨模型基准（需本地 hiai-core 在线）
+make bench           # 自建 16 题 s-expr vs JSON
+make bfcl N=40       # 真实 BFCL v3 simple（全量可传 N=400）
+make compose         # 19 题 plan-execute vs JSON 工具链
 ```
-# 确定性单测(回放,CI 默认):
-make test            # 只跑 unit/ + 回放 capability/scenarios
-
-# 真打模型 + 刷新 fixtures:
-make test-live
-
-# 基准:
-make bench
-```
-当前阶段:**用例即规格**。`unit/safe_eval.cases.lisp` 与 `unit/schema.cases.lisp` 已是机器可读数据,
-M0 的 runner 直接加载即可。其余按上表在对应里程碑补齐。
