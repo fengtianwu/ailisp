@@ -106,4 +106,18 @@ SELECT 'a;b' AS x")
            (list (ailisp::%pick-model-id entries hiai)
                  (ailisp::%pick-model-id entries nil)))
    :value ["/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"
-           "/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"]))
+           "/Users/u/.lmstudio/models/Qwen3-Coder-30B-A3B-Instruct-MLX-4bit"])
+
+  ;; %openai-params: temp=0 stays unseeded, explicit :seed is kept, temp>0 auto-seeds distinctly
+  (:name "openai-params-auto-seeds-only-positive-temp"
+   :form (let* ((m (make-openai-model))
+                (p0 (ailisp::%openai-params '(:temp 0) m))
+                (pe (ailisp::%openai-params '(:temp 0.7 :seed 42) m))
+                (p1 (ailisp::%openai-params '(:temp 0.7) m))
+                (p2 (ailisp::%openai-params '(:temp 0.7) m))
+                (s1 (cdr (assoc "seed" p1 :test #'string=)))
+                (s2 (cdr (assoc "seed" p2 :test #'string=))))
+           (list (null (assoc "seed" p0 :test #'string=))
+                 (cdr (assoc "seed" pe :test #'string=))
+                 (and (integerp s1) (integerp s2) (/= s1 s2))))
+   :value [t 42 t]))

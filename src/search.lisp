@@ -203,21 +203,28 @@
                  (float (length examples))))
         (error () 0.0))))
 
-(defun %skill-candidate (name params description examples feedback model temp)
-  "One model shot -> the first balanced SKILL form as a string (or NIL)."
-  (let ((raw (handler-case
-                 (llm (%skill-prompt name params description examples feedback)
-                      :model model :params (list :temp temp)
-                      :system "You write Cadence SKILL in list (prefix) notation. Output ONE (defun ...) form, no prose.")
-               (error () nil))))
-    (and raw (%first-sexpr-text raw))))
+(defun %skill-candidate (base-prompt name params prev-state fault model temp)
+  "One model shot -> the extracted SKILL procedure form as a string (or NIL). When PREV-STATE
+   is non-nil, places it in the assistant turn with FAULT in the user turn so chat/coder models
+   genuinely repair their failed branch instead of copy-echoing it."
+  (multiple-value-bind (prompt history)
+      (if prev-state
+          (%skill-repair-turn base-prompt name params prev-state fault)
+          (values base-prompt nil))
+    (let ((raw (handler-case
+                   (llm prompt :model model :history history :params (list :temp temp)
+                        :system *skill-system-prompt*)
+                 (error () nil))))
+      (and raw (%first-sexpr-text raw)))))
 
 (defun %skill-fault (source namesym name examples)
   "Concrete diagnostic for why SOURCE scored < 1.0 (lint -> proc name check -> test verify)."
-  (or (skill-lint source)
+  (or (let ((lint (skill-lint source)))
+        (and lint (format nil "failed to lint: ~A" lint)))
       (and (not (member namesym (skill-defs source)))
            (format nil "you must define a procedure named ~A" name))
-      (skill-verify source namesym examples)
+      (let ((fail (skill-verify source namesym examples)))
+        (and fail (format nil "failed test: ~A" fail)))
       "it did not pass all tests"))
 
 ;;; ---- search-skill: the tree-search counterpart of WRITE-SKILL ----------------------------
@@ -234,29 +241,29 @@
    the greedy policy can get pinned to). Returns (values SKILL-SOURCE ok score)."
   (let* ((examples (%clean-examples examples))
          (namesym (skill-intern name))
+         (base-prompt (%skill-prompt name params description examples))
          (seen-cands (make-hash-table :test 'equal))
          (score (lambda (state) (if (null state) 0.0 (skill-score state namesym examples))))
          (goalp (lambda (state) (and state (>= (funcall score state) 1.0))))
          (expand (lambda (state)
                    ;; Root k=0 tries temp 0 (deterministic best shot, matching write-skill try 0)
-                   ;; and short-circuits on 1.0; sibling/deeper branches use diverse temperatures
-                   ;; (0.3..0.95) and retry once at higher temp if a sample duplicates an already-seen
-                   ;; candidate, preventing premature frontier starvation.
-                   (let ((fb (and state
-                                  (format nil "~%(previous attempt:~%~A~%scored ~,2F: ~A -- fix it)"
-                                          state
-                                          (funcall score state)
-                                          (%skill-fault state namesym name examples))))
+                   ;; and short-circuits on 1.0; sibling/child expansions use diverse temperatures
+                   ;; (0.35..0.95) and multi-turn repair history on STATE.
+                   (let ((fault (and state
+                                     (format nil "scored ~,2F -- ~A"
+                                             (funcall score state)
+                                             (%skill-fault state namesym name examples))))
                          (out '()))
                      (block gen
                        (dotimes (k branch)
                          (let* ((base-temp (if (and (null state) (zerop k))
                                                0
-                                               (min 0.9 (+ 0.3 (* 0.35 k)))))
-                                (cand (%skill-candidate name params description examples fb model base-temp)))
-                           (when (and cand (gethash cand seen-cands))
-                             (setf cand (%skill-candidate name params description examples fb model
-                                                          (min 0.95 (+ base-temp 0.35)))))
+                                               (min 0.9 (+ 0.35 (* 0.35 k)))))
+                                (cand (%skill-candidate base-prompt name params state fault model base-temp)))
+                           (when (and state cand (gethash cand seen-cands))
+                             (setf cand (%skill-candidate base-prompt name params cand
+                                                          (%skill-fault cand namesym name examples)
+                                                          model (min 0.95 (+ base-temp 0.3)))))
                            (when cand
                              (setf (gethash cand seen-cands) t)
                              (push cand out)

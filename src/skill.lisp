@@ -28,24 +28,145 @@
     rt)
   "A plain readtable (NOT *ailisp-readtable*) for reading SKILL list notation.")
 
+(defun %skill-ident-start-p (c)
+  (or (alpha-char-p c) (char= c #\_)))
+
+(defun %skill-ident-char-p (c)
+  (or (alphanumericp c) (member c '(#\_ #\- #\? #\!))))
+
+(defun %skill-normalize-c-calls (s)
+  "Normalize Cadence SKILL C-style functional calls `fn(a b)` (an identifier immediately
+   followed by `(` with no intervening whitespace) into list notation `(fn a b)`, leaving
+   string literals and `;` comments untouched."
+  (with-output-to-string (out)
+    (let ((i 0) (n (length s)) (in-str nil))
+      (loop while (< i n) do
+        (let ((c (char s i)))
+          (cond
+            (in-str
+             (write-char c out)
+             (cond ((and (char= c #\\) (< (1+ i) n))
+                    (incf i) (write-char (char s i) out))
+                   ((char= c #\") (setf in-str nil)))
+             (incf i))
+            ((char= c #\")
+             (setf in-str t) (write-char c out) (incf i))
+            ((char= c #\;)
+             (loop while (and (< i n) (char/= (char s i) #\Newline))
+                   do (write-char (char s i) out) (incf i)))
+            ((and (%skill-ident-start-p c)
+                  (or (zerop i)
+                      (let ((prev (char s (1- i))))
+                        (and (not (%skill-ident-char-p prev))
+                             (not (member prev '(#\\ #\# #\:)))))))
+             (let ((j (1+ i)))
+               (loop while (and (< j n) (%skill-ident-char-p (char s j))) do (incf j))
+               (if (and (< j n) (char= (char s j) #\())
+                   (progn
+                     (write-char #\( out)
+                     (write-string s out :start i :end j)
+                     (write-char #\Space out)
+                     (setf i (1+ j)))
+                   (progn
+                     (write-string s out :start i :end j)
+                     (setf i j)))))
+            (t
+             (write-char c out)
+             (incf i))))))))
+
+(defun %split-lines (s)
+  "Split S on #\\Newline into a vector of line strings (stripping trailing #\\Return)."
+  (let ((lines '()) (start 0) (n (length s)))
+    (loop for i from 0 below n do
+      (when (char= (char s i) #\Newline)
+        (let ((end (if (and (> i start) (char= (char s (1- i)) #\Return)) (1- i) i)))
+          (push (subseq s start end) lines))
+        (setf start (1+ i))))
+    (let ((end (if (and (> n start) (char= (char s (1- n)) #\Return)) (1- n) n)))
+      (push (subseq s start end) lines))
+    (coerce (nreverse lines) 'vector)))
+
+(defun %skill-head-at (s idx)
+  "Return the lowercase head identifier immediately following `(` at IDX in S, or \"\"."
+  (let ((i (1+ idx)) (n (length s)))
+    (loop while (and (< i n) (member (char s i) '(#\Space #\Tab #\Newline #\Return))) do (incf i))
+    (let ((start i))
+      (loop while (and (< i n)
+                       (not (member (char s i) '(#\Space #\Tab #\Newline #\Return #\( #\) #\" #\;))))
+            do (incf i))
+      (string-downcase (subseq s start i)))))
+
+(defun %skill-diagnose-parens (source)
+  "Check parenthesis balance in SOURCE (respecting strings and `;` comments). Returns NIL if
+   balanced, else a line-pinpointed 'parse error: ...' string identifying early-closed forms
+   like LET or unclosed forms without internal SBCL stream noise."
+  (let ((lines (%split-lines source))
+        (stack '()) (early-closes '()) (extra-line nil)
+        (opens 0) (closes 0)
+        (line 1) (in-str nil) (i 0) (n (length source)))
+    (loop while (< i n) do
+      (let ((c (char source i)))
+        (cond
+          (in-str
+           (cond ((char= c #\\) (incf i))
+                 ((char= c #\") (setf in-str nil))
+                 ((char= c #\Newline) (incf line))))
+          ((char= c #\") (setf in-str t))
+          ((char= c #\;)
+           (loop while (and (< i n) (char/= (char source i) #\Newline)) do (incf i))
+           (when (< i n) (incf line)))
+          ((char= c #\Newline) (incf line))
+          ((char= c #\()
+           (incf opens)
+           (push (cons (%skill-head-at source i) line) stack))
+          ((char= c #\))
+           (incf closes)
+           (if stack
+               (let ((top (pop stack)))
+                 (when (and (member (car top) '("let" "defun" "procedure") :test #'string=)
+                            (< (cdr top) line))
+                   (push (list (car top) (cdr top) line) early-closes)))
+               (unless extra-line (setf extra-line line))))))
+      (incf i))
+    (cond
+      ((or extra-line (> closes opens))
+       (let* ((diff (max 1 (- closes opens)))
+              (eline (or extra-line line))
+              (early (find-if (lambda (ec)
+                                (and (string= (first ec) "let") (< (third ec) eline)))
+                              early-closes)))
+         (if early
+             (format nil "parse error: ~D extra ')' (~D '(' vs ~D ')'):~%  Line ~D closed (~A ...) early: `~A`~%  Line ~D has an unmatched ')': `~A`~%  Fix: remove ~D ')' from the end of Line ~D so the following expression stays inside (~A ...)."
+                     diff opens closes
+                     (third early) (first early) (aref lines (1- (third early)))
+                     eline (aref lines (1- eline))
+                     diff (third early) (first early))
+             (format nil "parse error: ~D extra ')' (~D '(' vs ~D ')') -- unmatched ')' on line ~D: `~A`"
+                     diff opens closes eline (aref lines (1- eline))))))
+      ((> opens closes)
+       (let ((top (first stack)))
+         (format nil "parse error: missing ~D ')' (~D '(' vs ~D ')'); unclosed (~A ...) opened on line ~D"
+                 (- opens closes) opens closes
+                 (if (and top (plusp (length (car top)))) (car top) "form")
+                 (if top (cdr top) 1))))
+      (t nil))))
+
 (defun skill-read-all (source)
-  "Read every top-level form in SOURCE (a SKILL list-notation string). Symbols intern into
-   :AILISP (upcased); we match operators by NAME, so package/case don't matter downstream."
-  (let ((*readtable* *skill-readtable*)
-        (*package* (find-package :ailisp))
-        (*read-eval* nil))
+  "Read every top-level form in SOURCE (a SKILL list-notation string; C-style `fn(a b)` calls
+   are transparently normalized to `(fn a b)`). Symbols intern into :AILISP (upcased); we match
+   operators by NAME, so package/case don't matter downstream."
+  (let* ((*readtable* *skill-readtable*)
+         (*package* (find-package :ailisp))
+         (*read-eval* nil)
+         (norm (%skill-normalize-c-calls source))
+         (paren-err (%skill-diagnose-parens norm)))
+    (when paren-err (%skill-err "~A" paren-err))
     (handler-case
-        (with-input-from-string (in source)
+        (with-input-from-string (in norm)
           (loop for form = (read in nil :eof)
                 until (eq form :eof) collect form))
       (skill-error (e) (error e))
-      (error (e)
-        (let ((msg (princ-to-string e)))
-          (%skill-err "parse error: ~A~A"
-                      msg
-                      (if (search "unmatched close parenthesis" msg :test #'char-equal)
-                          " (your form has an extra ')' -- an inner form like FOR or LET closed with too many ')'s)"
-                          "")))))))
+      (error (e) (%skill-err "parse error: ~A" (princ-to-string e))))))
 
 (defun skill-intern (name)
   "The symbol an agent-supplied procedure NAME (string or symbol) reads as -- always
@@ -80,9 +201,12 @@
 (%defskill "quotient"   (&rest xs) (apply #'%skill-quotient xs))
 (%defskill "/"          (&rest xs) (apply #'/ (mapcar #'%skill-num xs)))
 (%defskill "modulo"     (a b) (mod (%skill-num a) (%skill-num b)))
+(%defskill "mod"        (a b) (mod (%skill-num a) (%skill-num b)))
 (%defskill "remainder"  (a b) (rem (%skill-num a) (%skill-num b)))
 (%defskill "add1"       (x) (1+ (%skill-num x)))
+(%defskill "1+"         (x) (1+ (%skill-num x)))
 (%defskill "sub1"       (x) (1- (%skill-num x)))
+(%defskill "1-"         (x) (1- (%skill-num x)))
 (%defskill "minus"      (x) (- (%skill-num x)))
 (%defskill "abs"        (x) (abs (%skill-num x)))
 (%defskill "expt"       (a b) (expt (%skill-num a) (%skill-num b)))
@@ -105,6 +229,8 @@
 (%defskill "equal"    (a b) (or (equal a b) (and (numberp a) (numberp b) (= a b))))
 (%defskill "=="       (a b) (or (equal a b) (and (numberp a) (numberp b) (= a b))))
 (%defskill "nequal"   (a b) (not (or (equal a b) (and (numberp a) (numberp b) (= a b)))))
+(%defskill "!="       (a b) (not (or (equal a b) (and (numberp a) (numberp b) (= a b)))))
+(%defskill "/="       (a b) (not (or (equal a b) (and (numberp a) (numberp b) (= a b)))))
 (%defskill "eq"       (a b) (eql a b))
 (%defskill "zerop"    (x) (and (numberp x) (zerop x)))
 (%defskill "onep"     (x) (eql x 1))
@@ -174,7 +300,7 @@
 (defvar *skill-exited-lets* nil "Variables bound by LET blocks that have already closed in this run.")
 (defvar *skill-specials*
   '("quote" "defun" "procedure" "let" "setq" "if" "cond" "when" "unless"
-    "for" "foreach" "while" "progn" "and" "or" "sprintf" "printf" "println")
+    "for" "foreach" "while" "progn" "and" "or" "sprintf" "lsprintf" "printf" "println")
   "Operators handled directly by SKILL-APPLY (not in *skill-builtins*).")
 
 (defun %skill-lookup (sym frames)
@@ -203,7 +329,11 @@
            (%skill-err "unbound variable: ~(~A~)~A"
                        form
                        (if (member form *skill-exited-lets* :test #'eq)
-                           " (note: it WAS bound in an earlier LET that already closed -- remove the extra ')' that closed LET before this form)"
+                           (format nil " -- (~(~A~) WAS bound in an earlier LET that closed too early! ~
+                                        You put too many ')'s at the end of the form inside LET, leaving ~
+                                        the expression using ~(~A~) OUTSIDE the LET. Move one ')' from ~
+                                        before this expression to the end of DEFUN so it stays INSIDE LET)"
+                                   form form)
                            "")))))
     ((atom form) form)                                    ; number, string, char
     (t (skill-apply (car form) (cdr form) frames))))
@@ -230,7 +360,7 @@
       (if (consp (first args))
           (values (car (first args)) (cdr (first args)) (rest args))
           (values (first args) (second args) (cddr args)))
-    (unless (and (symbolp name) params (listp params))
+    (unless (and (>= (length args) 2) (symbolp name) (listp params))
       (%skill-err "malformed defun/procedure"))
     (setf (gethash name *skill-procs*) (cons params body))
     name))
@@ -314,6 +444,11 @@
            (let ((str (%skill-fmt fmt (%skill-evlist (cddr args) frames))))
              (when dest (%skill-set dest str frames))
              str))))
+      ((string-equal name "lsprintf")                       ; (lsprintf fmt args..)
+       (let ((fmt (skill-ev (first args) frames)))
+         (unless (stringp fmt)
+           (%skill-err "lsprintf: 1st arg must be a format string, got ~S" fmt))
+         (%skill-fmt fmt (%skill-evlist (rest args) frames))))
       ((or (string-equal name "printf") (string-equal name "println"))
        (let ((str (%skill-fmt (skill-ev (first args) frames) (%skill-evlist (rest args) frames))))
          (write-string str) (when (string-equal name "println") (terpri)) t))

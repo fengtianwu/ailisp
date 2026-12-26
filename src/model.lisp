@@ -303,20 +303,35 @@
                   rid)))))))
 
 (defvar *param-unset* '#:unset)
+(defvar *auto-seed* 0 "Monotonic counter mixed into per-call seeds when temp > 0 and :seed is unset.")
+(defvar *auto-seed-lock* (sb-thread:make-mutex :name "ailisp-auto-seed"))
 (defparameter *param-map*
   '((:top-p "top_p") (:top-k "top_k") (:min-p "min_p") (:seed "seed") (:stop "stop")
     (:presence-penalty "presence_penalty") (:frequency-penalty "frequency_penalty")
     (:repeat-penalty "repeat_penalty"))
   "Optional sampling params forwarded from :params to the OpenAI request when present.")
 
+(defun %next-auto-seed ()
+  "Return a fresh positive 31-bit integer seed so local MLX servers (which reuse a fixed
+   default RNG seed when `seed` is omitted) actually sample diversely when temperature > 0."
+  (sb-thread:with-mutex (*auto-seed-lock*)
+    (incf *auto-seed*)
+    (1+ (mod (+ (* *auto-seed* 2654435761) (get-internal-real-time)) 2147483646))))
+
 (defun %openai-params (params m)
   "Build the request param alist: model/temp/max_tokens always, plus any optional
-   sampling params (top_p/top_k/min_p/seed/stop/penalties) present in PARAMS."
-  (let ((acc (list (cons "max_tokens" (or (getf params :max-tokens) (openai-model-max-tokens m)))
-                   (cons "temperature" (or (getf params :temp) 0)))))
+   sampling params (top_p/top_k/min_p/seed/stop/penalties) present in PARAMS.
+   When temperature > 0 and :seed is omitted, supply a fresh seed so backends with a fixed
+   default seed (e.g. mlx_lm/mlx_vlm) still produce stochastic samples."
+  (let* ((temp (or (getf params :temp) 0))
+         (acc (list (cons "max_tokens" (or (getf params :max-tokens) (openai-model-max-tokens m)))
+                    (cons "temperature" temp))))
     (loop for (key name) in *param-map*
           for v = (getf params key *param-unset*)
           unless (eq v *param-unset*) do (push (cons name v) acc))
+    (when (and (numberp temp) (plusp temp)
+               (eq (getf params :seed *param-unset*) *param-unset*))
+      (push (cons "seed" (%next-auto-seed)) acc))
     acc))
 
 (defmethod chat ((m openai-model) messages &key params)

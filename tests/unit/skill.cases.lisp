@@ -65,6 +65,11 @@
    :source "(defun badfmt (x) (sprintf \"%d\" x))"
    :proc "badfmt" :args (3) :expect :error)
 
+  ;; Cadence SKILL C-style functional calls fn(a b) normalize cleanly to (fn a b)
+  (:name "c-style-functional-calls" :kind :run
+   :source "(defun busnets (base w) (let ((r nil)) (for i 0 sub1(w) (setq r (append r (list sprintf(nil \"%s<%d>\" base i))))) r))"
+   :proc "busnets" :args ("D" 3) :value ("D<0>" "D<1>" "D<2>"))
+
   ;; ---- linter: parse + unknown-operator, structure-aware for binding forms ----
   (:name "lint-clean" :kind :lint
    :source "(defun tri (n) (let ((s 0)) (for i 1 n (setq s (plus s i))) s))"
@@ -86,6 +91,14 @@
    :source "(defun f (x) (plus x 1)"
    :expect :bad :contains "parse error")
 
+  (:name "lint-pinpoints-early-let-close-line" :kind :lint
+   :source "(defun busnets (base w)
+  (let ((result nil))
+    (for i 0 (sub1 w)
+      (setq result (cons (sprintf nil \"%s<%d>\" base i) result))))
+    (reverse result)))"
+   :expect :bad :contains "Line 4 closed (let ...) early")
+
   ;; ---- the agent: self-heal from lint error, then a failing test, to a correct proc ----
   (:name "write-self-heal" :kind :write
    :desc "n factorial" :proc "fact" :params (n) :examples (((5) 120) ((1) 1))
@@ -98,6 +111,15 @@
   (:name "write-first-try" :kind :write
    :desc "square of x" :proc "sq" :params (x) :examples (((5) 25) ((3) 9))
    :script ("(defun sq (x) (times x x))")
+   :expect-ok t :calls 1)
+
+  ;; prose with parenthesized math like (n+1) before ```skill (defun ...) ``` does not fool extraction
+  (:name "write-skips-prose-parens-before-code" :kind :write
+   :desc "sum 1..n" :proc "gauss" :params (n) :examples (((10) 55) ((1) 1))
+   :script ("Use n*(n+1)/2:
+```skill
+(defun gauss (n) (quotient (times n (add1 n)) 2))
+```")
    :expect-ok t :calls 1)
 
   ;; trailing unmatched ')' (even after newline) is NOT silently chopped off by %first-sexpr-text
