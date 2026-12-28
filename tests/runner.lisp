@@ -20,7 +20,8 @@
     "tests/unit/replay.cases.lisp"
     "tests/unit/mcp.cases.lisp"
     "tests/unit/skill.cases.lisp"
-    "tests/unit/search.cases.lisp"))
+    "tests/unit/search.cases.lisp"
+    "tests/unit/coder.cases.lisp"))
 
 (defun read-cases-file (path)
   "Return the list of (deftestset NAME case...) forms in PATH, read as data."
@@ -492,6 +493,298 @@
                 (values nil (format nil "ok ~S != ~S" (and ok t) (getf c :expect-ok))))
                (t (values t nil))))))))
 
+(defun %make-temp-ws (tag)
+  (let ((dir (format nil "/tmp/ailisp-coder-test-~A-~D-~D/"
+                     tag (get-universal-time) (random 1000000))))
+    (ensure-directories-exist dir)
+    dir))
+
+(defun %cleanup-temp-ws (dir)
+  (ignore-errors (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir)
+                                             :validate t :if-does-not-exist :ignore)))
+
+(defun run-coder-case (c)
+  (ecase (getf c :kind)
+    (:sandbox
+     (let* ((dir (%make-temp-ws "sb"))
+            (root (ailisp::%ws-root dir)))
+       (unwind-protect
+            (multiple-value-bind (full err) (ailisp::%ws-resolve root (getf c :path))
+              (ecase (getf c :expect)
+                (:ok   (if (and full (null err)) (values t nil)
+                           (values nil (format nil "expected :ok got err=~S" err))))
+                (:deny (if (and (null full) err) (values t nil)
+                           (values nil (format nil "expected :deny got full=~S" full))))))
+         (%cleanup-temp-ws dir))))
+    (:parse
+     (multiple-value-bind (forms blocks err)
+         (ailisp::%parse-coder-turn (getf c :raw)
+                                    :read-package (find-package :ailisp)
+                                    :allowed-names '("WRITE_FILE" "RUN_SHELL" "EDIT_FILE"))
+       (let* ((bid (getf c :expect-block))
+              (bval (and bid (cdr (assoc bid blocks :test #'string=)))))
+         (cond (err (values nil (format nil "unexpected parse error: ~A" err)))
+               ((not (= (length forms) (getf c :expect-forms)))
+                (values nil (format nil "forms ~D != ~D (~S)" (length forms) (getf c :expect-forms) forms)))
+               ((and bid (null bval))
+                (values nil (format nil "missing block ~S" bid)))
+               ((and (getf c :expect-contains) (not (search (getf c :expect-contains) bval)))
+                (values nil (format nil "block ~S lacks ~S (got ~S)" bid (getf c :expect-contains) bval)))
+               (t (values t nil))))))
+    (:parse-error
+     (multiple-value-bind (forms blocks err)
+         (ailisp::%parse-coder-turn (getf c :raw) :read-package (find-package :ailisp))
+       (declare (ignore blocks))
+       (if (and (null forms) err)
+           (values t nil)
+           (values nil (format nil "expected parse error, got forms=~S err=~S" forms err)))))
+    (:contract-roundtrip
+     (let* ((dir (%make-temp-ws "rt"))
+            (path (concatenate 'string dir ".ailisp-contract.lisp"))
+            (orig (list 'ailisp:%map
+                        :title "CDL Merger" :goal "Merge series/parallel MOS"
+                        :language "python" :inputs '("CDL file") :outputs '("reduced CDL")
+                        :deliverables '("cdl.py" "test_cdl.py")
+                        :acceptance '("python3 -m unittest test_cdl.py")
+                        :constraints '("preserve comments"))))
+       (unwind-protect
+            (progn
+              (ailisp:save-contract orig path)
+              (let ((loaded (ailisp:load-contract path)))
+                (if (equal loaded orig)
+                    (values t nil)
+                    (values nil (format nil "roundtrip mismatch: ~S != ~S" loaded orig)))))
+         (%cleanup-temp-ws dir))))
+    (:draft
+     (let* ((dir (%make-temp-ws "draft"))
+            (m (ailisp:make-mock-model :responses (getf c :script))))
+       (unwind-protect
+            (let ((contract (ailisp:draft-contract "make an adder" :workspace dir :model m)))
+              (multiple-value-bind (ok reason) (ailisp:validate-contract contract)
+                (cond ((not ok) (values nil (format nil "invalid contract: ~A" reason)))
+                      ((not (= (ailisp:mock-model-calls m) 2))
+                       (values nil (format nil "expected 2 model calls (1 retry), got ~D" (ailisp:mock-model-calls m))))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:negotiate
+     (let* ((dir (%make-temp-ws "neg"))
+            (m (ailisp:make-mock-model :responses (getf c :script))))
+       (unwind-protect
+            (with-input-from-string (in (getf c :input))
+              (with-output-to-string (out)
+                (multiple-value-bind (contract status)
+                    (ailisp:negotiate-contract dir :model m :in in :out out :verbose nil)
+                  (let ((saved (concatenate 'string (ailisp::%ws-root dir) ".ailisp-contract.lisp")))
+                    (cond ((not (eq status :signed))
+                           (values nil (format nil "expected :signed got ~S" status)))
+                          ((not (probe-file saved))
+                           (values nil "contract file not persisted on /sign"))
+                          ((not (ailisp:validate-contract contract))
+                           (values nil "signed contract failed validation"))
+                          (t (values t nil)))))))
+         (%cleanup-temp-ws dir))))
+    (:execute-heal
+     (let* ((dir (%make-temp-ws "heal"))
+            (contract (list 'ailisp:%map
+                            :title "Adder" :goal "Return a+b" :language "python"
+                            :inputs '("two ints") :outputs '("int sum")
+                            :deliverables '("add.py" "test_add.py")
+                            :acceptance '("python3 -m unittest test_add.py")
+                            :constraints '("pure python")))
+            (m (ailisp:make-mock-model
+                :responses
+                (list
+                 ;; Turn 1: writes BUGGY add.py (a - b) and test_add.py, and prematurely claims (done)!
+                 "(progn
+  (write_file \"add.py\" :block \"impl\")
+  (write_file \"test_add.py\" :block \"tests\")
+  (done \"wrote adder\"))
+```block:impl
+def add(a, b):
+    return a - b
+```
+```block:tests
+import unittest
+from add import add
+class T(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(add(2, 3), 5)
+```"
+                 ;; Turn 2: after verification gate rejects (done), repairs via edit_file and calls (done)
+                 "(progn
+  (edit_file \"add.py\" :old-block \"o1\" :new-block \"n1\")
+  (done \"fixed bug and verified\"))
+```block:o1
+    return a - b
+```
+```block:n1
+    return a + b
+```"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps)
+                (ailisp:execute-contract contract dir :model m :max-steps 5 :kb nil :verbose nil)
+              (declare (ignore summary))
+              (cond ((not (eq status :ok))
+                     (values nil (format nil "expected :ok got ~S (~A)" status report)))
+                    ((not (= steps 2))
+                     (values nil (format nil "expected 2 steps (reject + heal), got ~D" steps)))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:execute-skill
+     (let* ((dir (%make-temp-ws "skill"))
+            (contract (list 'ailisp:%map
+                            :title "SKILL Inc" :goal "Increment integer in SKILL" :language "skill"
+                            :inputs '("int x") :outputs '("x+1")
+                            :deliverables '("inc.il")
+                            :acceptance '("test -s inc.il")
+                            :constraints '("valid SKILL syntax")))
+            (m (ailisp:make-mock-model
+                :responses
+                (list
+                 ;; Turn 1: writes invalid SKILL (unmatched paren) + premature (done) -> rejected by auto-lint!
+                 "(progn
+  (write_file \"inc.il\" :block \"s1\")
+  (done \"wrote inc.il\"))
+```block:s1
+(defun incOne (x) (plus x 1)))
+```"
+                 ;; Turn 2: fixes inc.il, verifies with skill_run, calls (done) -> passes!
+                 "(progn
+  (write_file \"inc.il\" :block \"s2\")
+  (skill_run :file \"inc.il\" \"(incOne 41)\")
+  (done \"fixed and verified inc.il\"))
+```block:s2
+(defun incOne (x) (plus x 1))
+```"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps)
+                (ailisp:execute-contract contract dir :model m :max-steps 5 :kb nil :verbose nil)
+              (declare (ignore summary))
+              (cond ((not (eq status :ok))
+                     (values nil (format nil "expected :ok got ~S (~A)" status report)))
+                    ((not (= steps 2))
+                     (values nil (format nil "expected 2 steps (lint reject + fix), got ~D" steps)))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:confirm-deny
+     (let* ((dir (%make-temp-ws "cfm"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil
+                                       :confirm (lambda (kind summary)
+                                                  (declare (ignore kind summary))
+                                                  nil)))
+            (wf (find "WRITE_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                         :test #'string-equal))
+            (res (funcall (ailisp:tool-fn wf) "blocked.txt" "secret")))
+       (unwind-protect
+            (cond ((not (search "denied" res))
+                   (values nil (format nil "expected denied, got ~S" res)))
+                  ((probe-file (concatenate 'string dir "blocked.txt"))
+                   (values nil "file was created despite confirm returning nil"))
+                  (t (values t nil)))
+         (%cleanup-temp-ws dir))))
+    (:truncated-block
+     (let* ((dir (%make-temp-ws "trunc"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (raw "(write_file \"half.py\" :block \"b1\")
+```block:b1
+def incomplete():
+    x = \"unterminated"))
+       (unwind-protect
+            (multiple-value-bind (forms blocks err truncated unnamed)
+                (ailisp::%parse-coder-turn raw :read-package (find-package :ailisp)
+                                           :allowed-names '("WRITE_FILE"))
+              (declare (ignore err))
+              (multiple-value-bind (done-p summary obs)
+                  (ailisp::%eval-coder-forms forms blocks tools truncated unnamed)
+                (declare (ignore done-p summary))
+                (let ((msg (cdar obs)))
+                  (cond ((not (member "b1" truncated :test #'string=))
+                         (values nil (format nil "expected b1 in truncated, got ~S" truncated)))
+                        ((not (and msg (search "TRUNCATED" msg)))
+                         (values nil (format nil "expected TRUNCATED error, got ~S" obs)))
+                        ((probe-file (concatenate 'string dir "half.py"))
+                         (values nil "truncated half-file should not have been written"))
+                        (t (values t nil))))))
+         (%cleanup-temp-ws dir))))
+    (:unnamed-block
+     (let* ((dir (%make-temp-ws "unm"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (raw "(write_file \"ok.py\" :block \"impl\")
+```python
+def f():
+    return 42
+```"))
+       (unwind-protect
+            (multiple-value-bind (forms blocks err truncated unnamed)
+                (ailisp::%parse-coder-turn raw :read-package (find-package :ailisp)
+                                           :allowed-names '("WRITE_FILE"))
+              (declare (ignore err))
+              (multiple-value-bind (done-p summary obs)
+                  (ailisp::%eval-coder-forms forms blocks tools truncated unnamed)
+                (declare (ignore done-p summary obs))
+                (let ((full (concatenate 'string dir "ok.py")))
+                  (cond ((not (probe-file full))
+                         (values nil "unnamed python fence was not written to ok.py"))
+                        ((not (search "return 42" (ailisp::%read-entire-file full)))
+                         (values nil "ok.py missing expected content"))
+                        (t (values t nil))))))
+         (%cleanup-temp-ws dir))))
+    (:string-escapes
+     (let* ((raw "(write_file \"re.py\" \"import re\\nprint(re.findall(r'\\s+', 'a b'))\\n\")")
+            (forms (ailisp::%parse-coder-turn raw :read-package (find-package :ailisp)
+                                              :allowed-names '("WRITE_FILE")))
+            (str (third (first forms)))
+            (want (format nil "import re~%print(re.findall(r'\\s+', 'a b'))~%")))
+       (if (string= str want)
+           (values t nil)
+           (values nil (format nil "got ~S != ~S" str want)))))
+    (:triple-quote
+     (let* ((raw "(progn (list_files \"\") (write_file \"a.py\" \"\"\"#!/usr/bin/env python3
+print(\"hi\", r'\\s+')
+\"\"\"))")
+            (forms (ailisp::%parse-coder-turn raw :read-package (find-package :ailisp)
+                                              :allowed-names '("LIST_FILES" "WRITE_FILE")))
+            (f1 (second (first forms)))
+            (f2 (third (first forms))))
+       (cond ((not (string= (second f1) ""))
+              (values nil (format nil "empty string broken: ~S" f1)))
+             ((not (and (stringp (third f2))
+                        (search "#!/usr/bin/env python3" (third f2))
+                        (search "print(\"hi\", r'\\s+')" (third f2))))
+              (values nil (format nil "triple quote broken: ~S" f2)))
+             (t (values t nil)))))
+    (:strict-compat
+     (let ((ailisp:*coder-compat* nil))
+       ;; Strict mode still accepts canonical ```block:b1 ... ```
+       (multiple-value-bind (f1 b1 e1)
+           (ailisp::%parse-coder-turn "(write_file \"a.py\" :block \"b1\")
+```block:b1
+print(1)
+```"
+                                      :read-package (find-package :ailisp)
+                                      :allowed-names '("WRITE_FILE"))
+         ;; Strict mode detaches :loose-fences (python:b1 is NOT parsed as a block)
+         (multiple-value-bind (f2 b2 e2)
+             (ailisp::%parse-coder-turn "(write_file \"a.py\" :block \"b1\")
+```python:b1
+print(1)
+```"
+                                        :read-package (find-package :ailisp)
+                                        :allowed-names '("WRITE_FILE"))
+           (declare (ignore f2 e2))
+           ;; Strict mode detaches :string-escapes (\n stays literal 'n' under standard CL reader)
+           (let* ((f3 (ailisp::%parse-coder-turn "(write_file \"a.py\" \"a\\nb\")"
+                                                 :read-package (find-package :ailisp)
+                                                 :allowed-names '("WRITE_FILE")))
+                  (s3 (third (first f3))))
+             (cond ((or e1 (null f1) (null (assoc "b1" b1 :test #'string=)))
+                    (values nil "strict mode broke canonical ```block:b1"))
+                   ((not (null b2))
+                    (values nil (format nil "strict mode should ignore python:b1, got ~S" b2)))
+                   ((not (string= s3 "anb"))
+                    (values nil (format nil "strict mode should use standard CL readtable, got ~S" s3)))
+                   (t (values t nil))))))))))
+
 (defun run-case (testset-name c)
   (cond ((string-equal testset-name "GRADE")           (run-grade-case c))
         ((string-equal testset-name "BFCL-GRADE")      (run-bfcl-grade-case c))
@@ -512,6 +805,7 @@
         ((string-equal testset-name "MCP")             (run-mcp-case c))
         ((string-equal testset-name "SKILL")           (run-skill-case c))
         ((string-equal testset-name "SEARCH")          (run-search-case c))
+        ((string-equal testset-name "CODER")           (run-coder-case c))
         (t (values nil (format nil "unknown testset ~A" testset-name)))))
 
 (defun run-all ()

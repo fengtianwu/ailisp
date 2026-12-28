@@ -6,7 +6,7 @@
                "src/model" "src/skills" "src/ai" "src/safe-eval"
                "src/agent" "src/repel" "src/rag" "src/build" "src/patterns"
                "src/wolfram" "src/sql" "src/intent" "src/fallback" "src/parallel"
-               "src/nl" "src/replay" "src/mcp" "src/skill" "src/skill-agent" "src/search"
+               "src/nl" "src/replay" "src/mcp" "src/skill" "src/skill-agent" "src/search" "src/coder"
                "bench/grade" "bench/harness" "bench/bfcl"
                "tests/runner"))
     (load (merge-pathnames (concatenate 'string f ".lisp") root))))

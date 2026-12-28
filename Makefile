@@ -25,7 +25,7 @@ bench:
 bfcl:
 	$(SBCL) --script run-bfcl.lisp $(N)
 
-.PHONY: test test-live bench record replay ci nl repel fallback parallel sql intent mcp skill search
+.PHONY: test test-live bench record replay ci nl repel fallback parallel sql intent mcp skill search code
 
 # Composability bench: plan-execute (1 s-expr program) vs JSON tool-chaining.
 compose:
@@ -92,6 +92,11 @@ skill:
 # on the same task/model, counting model calls. Offline self-check + live head-to-head.
 search:
 	$(SBCL) --script run-search.lisp
+
+# Two-phase contract-driven EDA coding agent (Phase 1 negotiate contract -> Phase 2 execute & verify).
+# Optional args: WS=./work TASK="..." CONTRACT=path/to/.ailisp-contract.lisp STEPS=20 CONFIRM=1 STRICT=1
+code:
+	$(SBCL) --script run-coder.lisp --ws "$(or $(WS),.)" $(if $(TASK),--task "$(TASK)") $(if $(CONTRACT),--contract "$(CONTRACT)") $(if $(STEPS),--steps "$(STEPS)") $(if $(CONFIRM),--confirm) $(if $(STRICT),--strict)
 
 # The full offline gate for CI: deterministic suite + replayed live flows. No network.
 ci: test replay

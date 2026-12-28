@@ -25,7 +25,8 @@
                              (:file "mcp")
                              (:file "skill")
                              (:file "skill-agent")
-                             (:file "search"))))
+                             (:file "search")
+                             (:file "coder"))))
   :in-order-to ((asdf:test-op (asdf:test-op "ailisp/tests"))))
 
 (asdf:defsystem "ailisp/bench"

@@ -51,6 +51,11 @@
    #:tree-search #:snode #:make-snode #:snode-state #:snode-score #:snode-parent #:snode-depth
    #:snode-path #:skill-score #:search-skill #:mcts #:search-build
    #:llm-judge #:search-answer
+   ;; two-phase contract-driven EDA coding agent
+   #:*coder-compat* #:*contract-schema* #:validate-contract #:format-contract
+   #:save-contract #:load-contract
+   #:coder-tools #:draft-contract #:negotiate-contract #:verify-contract #:execute-contract
+   #:code-agent
    ;; bench (M7)
    #:*last-usage* #:*bench-tasks* #:run-bench #:run-task
    #:parse-call-sexpr #:parse-call-json #:grade-call #:arg=
