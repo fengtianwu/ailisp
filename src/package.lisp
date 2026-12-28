@@ -52,8 +52,11 @@
    #:snode-path #:skill-score #:search-skill #:mcts #:search-build
    #:llm-judge #:search-answer
    ;; two-phase contract-driven EDA coding agent
-   #:*coder-compat* #:*contract-schema* #:validate-contract #:format-contract
-   #:save-contract #:load-contract
+   #:*coder-compat* #:*default-contract-sla* #:*default-contract-delivery*
+   #:*contract-sla-schema* #:*contract-delivery-schema* #:*contract-schema*
+   #:*contract-mailer* #:parse-contract-time #:format-universal-time
+   #:normalize-contract #:validate-contract #:format-contract #:format-ledger
+   #:save-contract #:load-contract #:deliver-contract-report #:spawn-background-contract
    #:coder-tools #:draft-contract #:negotiate-contract #:verify-contract #:execute-contract
    #:code-agent
    ;; bench (M7)

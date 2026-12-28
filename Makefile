@@ -94,9 +94,9 @@ search:
 	$(SBCL) --script run-search.lisp
 
 # Two-phase contract-driven EDA coding agent (Phase 1 negotiate contract -> Phase 2 execute & verify).
-# Optional args: WS=./work TASK="..." CONTRACT=path/to/.ailisp-contract.lisp STEPS=20 CONFIRM=1 STRICT=1
+# Optional args: WS=./work TASK="..." CONTRACT=path STEPS=20 WALL=300 BUDGET=40000 AT="23:00" DEADLINE="08:00" EMAIL=you@x.com BG=1 CONFIRM=1 STRICT=1
 code:
-	$(SBCL) --script run-coder.lisp --ws "$(or $(WS),.)" $(if $(TASK),--task "$(TASK)") $(if $(CONTRACT),--contract "$(CONTRACT)") $(if $(STEPS),--steps "$(STEPS)") $(if $(CONFIRM),--confirm) $(if $(STRICT),--strict)
+	$(SBCL) --script run-coder.lisp --ws "$(or $(WS),.)" $(if $(TASK),--task "$(TASK)") $(if $(CONTRACT),--contract "$(CONTRACT)") $(if $(STEPS),--steps "$(STEPS)") $(if $(WALL),--wall "$(WALL)") $(if $(BUDGET),--budget "$(BUDGET)") $(if $(AT),--at "$(AT)") $(if $(DEADLINE),--deadline "$(DEADLINE)") $(if $(EMAIL),--email "$(EMAIL)") $(if $(BG),--bg) $(if $(CONFIRM),--confirm) $(if $(STRICT),--strict)
 
 # The full offline gate for CI: deterministic suite + replayed live flows. No network.
 ci: test replay

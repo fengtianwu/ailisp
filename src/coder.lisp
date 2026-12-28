@@ -250,6 +250,54 @@
                      (subseq haystack (+ hit (length needle))))
         haystack)))
 
+(defun %rtrim-line (s)
+  (string-right-trim '(#\Space #\Tab #\Return) s))
+
+(defun %line-spans (s)
+  "Return a vector of (start end has-nl-p) triples for every line in S."
+  (let ((spans '()) (start 0) (n (length s)))
+    (loop for i from 0 below n do
+      (when (char= (char s i) #\Newline)
+        (push (list start i t) spans)
+        (setf start (1+ i))))
+    (when (< start n)
+      (push (list start n nil) spans))
+    (coerce (nreverse spans) 'vector)))
+
+(defun %replace-once-rtrim (old new orig)
+  "Fallback line-span replacement ignoring trailing spaces/tabs/CR on each line (e.g. blank lines
+   with leftover indentation). Succeeds ONLY when there is strictly 1 unique contiguous match.
+   Returns (values updated-string-or-nil match-count)."
+  (let* ((old-had-nl (and (plusp (length old)) (char= (char old (1- (length old))) #\Newline)))
+         (old-body (if old-had-nl (subseq old 0 (1- (length old))) old))
+         (new-body (if (and old-had-nl (plusp (length new))
+                            (char= (char new (1- (length new))) #\Newline))
+                       (subseq new 0 (1- (length new)))
+                       new))
+         (old-lines (mapcar #'%rtrim-line (%coder-split-lines old-body)))
+         (m (length old-lines))
+         (spans (%line-spans orig))
+         (total (length spans)))
+    (when (or (zerop m) (> m total))
+      (return-from %replace-once-rtrim (values nil 0)))
+    (let ((hits '()))
+      (loop for i from 0 to (- total m) do
+        (when (loop for j from 0 below m
+                    for (st en) = (aref spans (+ i j))
+                    always (string= (nth j old-lines) (%rtrim-line (subseq orig st en))))
+          (push i hits)))
+      (if (= (length hits) 1)
+          (let* ((i (first hits))
+                 (span-start (first (aref spans i)))
+                 (last-span (aref spans (+ i m -1)))
+                 (span-end (second last-span)))
+            (values (concatenate 'string
+                                 (subseq orig 0 span-start)
+                                 new-body
+                                 (subseq orig span-end))
+                    1))
+          (values nil (length hits))))))
+
 (defun %read-entire-file (full-path)
   (with-open-file (in full-path :direction :input :external-format :utf-8)
     (with-output-to-string (out)
@@ -602,7 +650,8 @@
                                   all-forms)))
             (cond
               (action-forms (values action-forms blocks nil truncated unnamed))
-              (all-forms    (values all-forms blocks nil truncated unnamed))
+              ((and all-forms (null allowed-names))
+               (values all-forms blocks nil truncated unnamed))
               (scan-err     (values nil blocks scan-err truncated unnamed))
               (read-err     (values nil blocks read-err truncated unnamed))
               (t            (values nil blocks "no S-expression tool call found" truncated unnamed)))))))))
@@ -632,38 +681,106 @@
     (t (values nil "error: expected CONTENT string or :block \"id\""))))
 
 (defun %resolve-edit-block (kw v)
-  "Resolve :old-block / :new-block value V against *TURN-BLOCKS*, giving a crisp hint if
-   :PROMPT-HINTS compat is on and the model passed literal code text instead of a short ID."
+  "Resolve :old-block / :new-block value V against *TURN-BLOCKS*.
+   With :LOOSE-FENCES compat on, if V is not a known block ID and contains whitespace/newlines
+   (unambiguously literal code rather than a short ID like \"o1\"), accept it verbatim."
   (multiple-value-bind (txt e) (%resolve-block v)
-    (if (null e)
-        (values txt nil)
-        (if (and (%compat-p :prompt-hints)
-                 (stringp v) (or (find #\Space v) (find #\Newline v) (> (length v) 40)))
-            (values nil (format nil "error: ~(~A~) expects a SHORT block ID like \"o1\" paired with a ```block:o1 ... ``` fence in the same reply." kw))
-            (values nil e)))))
+    (cond
+      ((null e) (values txt nil))
+      ((and (%compat-p :loose-fences)
+            (stringp v) (or (find #\Space v) (find #\Newline v)))
+       (values v nil))
+      ((and (%compat-p :prompt-hints)
+            (stringp v) (or (find #\Space v) (find #\Newline v) (> (length v) 40)))
+       (values nil (format nil "error: ~(~A~) expects a SHORT block ID like \"o1\" paired with a ```block:o1 ... ``` fence in the same reply." kw)))
+      (t (values nil e)))))
+
+(defun %match-line-numbers (needle haystack &optional (base-line 1))
+  "Return 1-indexed line numbers (offset by BASE-LINE) where NEEDLE starts in HAYSTACK."
+  (let ((lines '()) (pos 0) (step (max 1 (length needle))))
+    (loop
+      (let ((hit (search needle haystack :start2 pos)))
+        (unless hit (return (nreverse lines)))
+        (push (+ base-line (count #\Newline haystack :end hit)) lines)
+        (setf pos (+ hit step))))))
+
+(defun %replace-all (needle replacement haystack)
+  (with-output-to-string (out)
+    (let ((pos 0) (nlen (max 1 (length needle))))
+      (loop
+        (let ((hit (search needle haystack :start2 pos)))
+          (unless hit
+            (write-string haystack out :start pos)
+            (return))
+          (write-string haystack out :start pos :end hit)
+          (write-string replacement out)
+          (setf pos (+ hit nlen)))))))
+
+(defun %replace-line-range (orig start-line end-line new)
+  "Replace 1-indexed inclusive lines START-LINE..END-LINE in ORIG with NEW.
+   Returns (values updated-string-or-nil error-or-nil)."
+  (let* ((spans (%line-spans orig))
+         (total (length spans))
+         (s (or start-line 1))
+         (e (or end-line s)))
+    (cond
+      ((zerop total) (values nil "error: file is empty"))
+      ((or (< s 1) (> s total) (< e s) (> e total))
+       (values nil (format nil "error: invalid line range ~D..~D (file has ~D lines)" s e total)))
+      (t
+       (let* ((span-start (first (aref spans (1- s))))
+              (span-end   (second (aref spans (1- e))))
+              (new-eff    (if (and (plusp (length new))
+                                   (char= (char new (1- (length new))) #\Newline))
+                              (subseq new 0 (1- (length new)))
+                              new)))
+         (values (concatenate 'string
+                              (subseq orig 0 span-start)
+                              new-eff
+                              (subseq orig span-end))
+                 nil))))))
 
 (defun %resolve-edit-args (args)
-  "Accept (old new) OR (:old-block \"a\" :new-block \"b\") OR mixed plist (:old ... :new ...)."
-  (cond
-    ((and (= (length args) 2) (stringp (first args)) (stringp (second args)))
-     (values (first args) (second args) nil))
-    ((and (evenp (length args)) (keywordp (first args)))
-     (let ((old nil) (new nil) (err nil))
-       (loop for (k v) on args by #'cddr do
-         (case k
-           (:old       (setf old v))
-           (:new       (setf new v))
-           (:old-block (multiple-value-bind (txt e) (%resolve-edit-block :old-block v)
-                         (if e (setf err e) (setf old txt))))
-           (:new-block (multiple-value-bind (txt e) (%resolve-edit-block :new-block v)
-                         (if e (setf err e) (setf new txt))))
-           (otherwise  (setf err (format nil "error: unknown edit_file keyword ~S" k)))))
-       (cond
-         (err (values nil nil err))
-         ((not (and (stringp old) (stringp new)))
-          (values nil nil "error: edit_file needs both old and new text"))
-         (t (values old new nil)))))
-    (t (values nil nil "error: edit_file expects (path old new) or (path :old-block \"o1\" :new-block \"n1\")"))))
+  "Accept:
+   - (old new [:start-line N :end-line M] [:all t])
+   - (:old ... :new ... [:start-line N :end-line M] [:all t])
+   - (:old-block \"o1\" :new-block \"n1\" ...)
+   - (:start-line N :end-line M :new \"...\" / :new-block \"n1\")  [direct line-range edit]
+   Returns (values old new start-line end-line replace-all err)."
+  (let ((old nil) (new nil) (start-line nil) (end-line nil) (replace-all nil) (err nil) (kw-args nil))
+    (cond
+      ((and (>= (length args) 2) (stringp (first args)) (stringp (second args)))
+       (setf old (first args) new (second args) kw-args (cddr args)))
+      ((and (evenp (length args)) (keywordp (first args)))
+       (setf kw-args args))
+      (t
+       (return-from %resolve-edit-args
+         (values nil nil nil nil nil
+                 "error: edit_file expects (path old new) or (path :start-line N :end-line M :new \"...\") or (path :old-block \"o1\" :new-block \"n1\")"))))
+    (unless (evenp (length kw-args))
+      (return-from %resolve-edit-args
+        (values nil nil nil nil nil "error: edit_file keyword arguments must come in pairs")))
+    (loop for (k v) on kw-args by #'cddr do
+      (case k
+        (:old       (setf old v))
+        (:new       (setf new v))
+        (:old-block (multiple-value-bind (txt e) (%resolve-edit-block :old-block v)
+                      (if e (setf err e) (setf old txt))))
+        (:new-block (multiple-value-bind (txt e) (%resolve-edit-block :new-block v)
+                      (if e (setf err e) (setf new txt))))
+        ((:start-line :start_line :start :from)
+         (if (integerp v) (setf start-line v) (setf err "error: :start-line must be an integer")))
+        ((:end-line :end_line :end :to)
+         (if (integerp v) (setf end-line v) (setf err "error: :end-line must be an integer")))
+        (:all       (setf replace-all (not (null v))))
+        (otherwise  (setf err (format nil "error: unknown edit_file keyword ~S" k)))))
+    (cond
+      (err (values nil nil nil nil nil err))
+      ((and (null old) start-line (stringp new))
+       (values nil new start-line (or end-line start-line) nil nil))
+      ((not (and (stringp old) (stringp new)))
+       (values nil nil nil nil nil "error: edit_file needs either (old new) or (:start-line N :end-line M :new \"...\")"))
+      (t (values old new start-line end-line replace-all nil)))))
 
 (defun %resolve-skill-source (root arg1 arg2)
   "Accept (\"src\") or (:block \"id\") or (:file \"path.il\"). Returns (values src err)."
@@ -694,11 +811,84 @@
                                (or (read-line *query-io* nil "") ""))))
          (and (plusp (length ans)) (member (char-downcase (char ans 0)) '(#\y #\1)))))))
 
+(defun %edit-mismatch-hint (old orig)
+  "When edit_file's OLD text is not found verbatim in ORIG, find the best non-blank anchor line
+   of OLD (first line, else longest matching line) and return a 5-line numbered snippet around it."
+  (let* ((old-lines (%coder-split-lines old))
+         (cands (remove-if-not (lambda (l) (>= (length (%trim-ws l)) 4)) old-lines))
+         (orig-lines (%coder-split-lines orig))
+         (ordered (when cands
+                    (cons (first cands)
+                          (sort (copy-list (rest cands)) #'> :key (lambda (l) (length (%trim-ws l)))))))
+         (hit (loop for cand in ordered
+                    for needle = (%trim-ws cand)
+                    for pos = (position-if (lambda (l) (search needle l)) orig-lines)
+                    when pos return pos)))
+    (when hit
+      (let* ((lo (max 0 (- hit 2)))
+             (hi (min (1- (length orig-lines)) (+ hit 2))))
+        (with-output-to-string (s)
+          (format s "~%Closest lines in file (copy exact lines or replace just the 2-4 changing lines):~%")
+          (loop for idx from lo to hi do
+            (format s "  ~D: ~A~%" (1+ idx) (nth idx orig-lines))))))))
+
+(defun %parse-read-args (args)
+  "Accept (), (start), (start end), or plist (:start-line/:start N :end-line/:end M)."
+  (cond
+    ((null args) (values 1 nil))
+    ((integerp (first args))
+     (values (first args) (and (integerp (second args)) (second args))))
+    ((and (evenp (length args)) (keywordp (first args)))
+     (let ((s 1) (e nil))
+       (loop for (k v) on args by #'cddr do
+         (case k
+           ((:start :start-line :start_line :from) (when (integerp v) (setf s v)))
+           ((:end :end-line :end_line :to)         (when (integerp v) (setf e v)))))
+       (values s e)))
+    (t (values 1 nil))))
+
+(defun %parse-opt-str-arg (args keys)
+  (cond
+    ((null args) "")
+    ((stringp (first args)) (first args))
+    ((and (evenp (length args)) (keywordp (first args)))
+     (loop for (k v) on args by #'cddr
+           when (and (member k keys) (stringp v)) return v
+           finally (return "")))
+    (t "")))
+
+(defun %parse-opt-num-arg (args keys default)
+  (cond
+    ((null args) default)
+    ((numberp (first args)) (first args))
+    ((and (evenp (length args)) (keywordp (first args)))
+     (loop for (k v) on args by #'cddr
+           when (and (member k keys) (numberp v)) return v
+           finally (return default)))
+    (t default)))
+
+(defun %ws-write-allowed-p (relpath write-scope)
+  "True if relative path RELPATH is permitted by contract WRITE-SCOPE list.
+   An empty list or an entry \"*\" / \".\" / \"\" allows the entire workspace;
+   entries ending with \"/\" allow that directory subtree; other entries match exact relative path."
+  (let ((rel (string-left-trim "./" relpath)))
+    (or (null write-scope)
+        (some (lambda (rule)
+                (let ((r (%trim-ws (or rule ""))))
+                  (cond
+                    ((or (string= r "") (string= r "*") (string= r ".")) t)
+                    ((char= (char r (1- (length r))) #\/)
+                     (%string-prefix-p (string-left-trim "./" r) rel))
+                    (t (string= (string-left-trim "./" r) rel)))))
+              write-scope))))
+
 (defun coder-tools (workspace &key (readonly nil) (confirm nil) (kb t) (skill t)
+                                   (write-scope nil) (default-timeout 30)
                                    (package (find-package :ailisp)))
   "Build the EDA coding TOOL list scoped strictly to WORKSPACE.
    READONLY=T exposes inspection + KB + SKILL lint (for Phase 1 contract negotiation).
-   READONLY=NIL adds write_file, edit_file, run_shell, and skill_run (for Phase 2 execution)."
+   READONLY=NIL adds write_file, edit_file, run_shell, and skill_run (for Phase 2 execution).
+   WRITE-SCOPE (when non-nil) restricts write_file/edit_file to contracted paths/subtrees."
   (let ((root (%ws-root workspace))
         (tools '()))
     (flet ((add (name doc fn)
@@ -716,15 +906,17 @@
                                     "(empty workspace)")))))
                  (%record-tool (format nil "list_files(~S)" (or subdir "")) res)))))
       (add "READ_FILE"
-           "Read a workspace file with line numbers. Usage: (read_file \"path\" [start-line end-line])"
-           (lambda (path &optional (start-line 1) end-line)
-             (multiple-value-bind (full err) (%ws-resolve root path)
-               (let ((res (or err (%read-file-lines full :start-line start-line :end-line end-line))))
-                 (%record-tool (format nil "read_file(~S)" path) res)))))
+           "Read a workspace file with line numbers. Usage: (read_file \"path\" [start-line end-line]) or (read_file \"path\" :start-line 10 :end-line 50)"
+           (lambda (path &rest args)
+             (multiple-value-bind (start-line end-line) (%parse-read-args args)
+               (multiple-value-bind (full err) (%ws-resolve root path)
+                 (let ((res (or err (%read-file-lines full :start-line start-line :end-line end-line))))
+                   (%record-tool (format nil "read_file(~S)" path) res))))))
       (add "GREP_FILES"
            "Search text across workspace files. Usage: (grep_files \"pattern\" [subdir])"
-           (lambda (pattern &optional (subdir ""))
-             (let ((res (%grep-workspace root subdir pattern)))
+           (lambda (pattern &rest args)
+             (let* ((subdir (%parse-opt-str-arg args '(:subdir :dir :path)))
+                    (res (%grep-workspace root subdir pattern)))
                (%record-tool (format nil "grep_files(~S)" pattern) res))))
       ;; 2. hiai-core EDA knowledge base
       (when kb
@@ -779,145 +971,431 @@
              "Create/overwrite a workspace file. Usage: (write_file \"path\" :block \"id\") with a ```block:id fence, or (write_file \"path\" \"text\")"
              (lambda (path &rest args)
                (multiple-value-bind (full perr) (%ws-resolve root path)
-                 (let ((res (cond
-                              (perr perr)
-                              (t (multiple-value-bind (content cerr) (%resolve-content-arg args)
-                                   (cond
-                                     (cerr cerr)
-                                     ((not (%confirm-action confirm :write
-                                                            (format nil "write ~A (~D chars)" path (length content))))
-                                      "denied by user")
-                                     (t (handler-case
-                                            (progn
-                                              (ensure-directories-exist full)
-                                              (with-open-file (out full :direction :output
-                                                                        :if-exists :supersede
-                                                                        :external-format :utf-8)
-                                                (write-string content out))
-                                              (format nil "ok: wrote ~D chars to ~A" (length content) path))
-                                          (error (e) (format nil "error writing ~A: ~A" path (princ-to-string e)))))))))))
+                 (let* ((rel (and full (%ws-relpath root full)))
+                        (res (cond
+                               (perr perr)
+                               ((not (%ws-write-allowed-p rel write-scope))
+                                (format nil "error: write to ~A denied by contract write_scope (~{~A~^, ~})"
+                                        rel write-scope))
+                               (t (multiple-value-bind (content cerr) (%resolve-content-arg args)
+                                    (cond
+                                      (cerr cerr)
+                                      ((not (%confirm-action confirm :write
+                                                             (format nil "write ~A (~D chars)" path (length content))))
+                                       "denied by user")
+                                      (t (handler-case
+                                             (progn
+                                               (ensure-directories-exist full)
+                                               (with-open-file (out full :direction :output
+                                                                         :if-exists :supersede
+                                                                         :external-format :utf-8)
+                                                 (write-string content out))
+                                               (format nil "ok: wrote ~D chars to ~A" (length content) path))
+                                           (error (e) (format nil "error writing ~A: ~A" path (princ-to-string e)))))))))))
                    (%record-tool (format nil "write_file(~S)" path) res)))))
         (add "EDIT_FILE"
-             "Replace one exact occurrence in a workspace file. Usage: (edit_file \"path\" :old-block \"o1\" :new-block \"n1\") where \"o1\"/\"n1\" are SHORT IDs matching ```block:o1 and ```block:n1 fences in the same reply."
+             "Replace exact text or a line range in a workspace file. Usage: (edit_file \"path\" \"old\" \"new\") or (edit_file \"path\" :start-line 10 :end-line 12 :new \"replacement\") or (:old-block \"o1\" :new-block \"n1\")."
              (lambda (path &rest args)
                (multiple-value-bind (full perr) (%ws-resolve root path)
-                 (let ((res (cond
-                              (perr perr)
-                              ((not (probe-file full)) (format nil "error: file not found: ~A" path))
-                              (t (multiple-value-bind (old new aerr) (%resolve-edit-args args)
-                                   (if aerr
-                                       aerr
-                                       (handler-case
-                                           (let* ((orig (%read-entire-file full))
-                                                  (hits (%count-occurrences old orig))
-                                                  (old-eff old)
-                                                  (new-eff new))
-                                             (when (and (zerop hits)
-                                                        (plusp (length old))
-                                                        (char= (char old (1- (length old))) #\Newline))
-                                               (let* ((o2 (subseq old 0 (1- (length old))))
-                                                      (n2 (if (and (plusp (length new))
-                                                                   (char= (char new (1- (length new))) #\Newline))
-                                                              (subseq new 0 (1- (length new)))
-                                                              new))
-                                                      (h2 (%count-occurrences o2 orig)))
-                                                 (when (= h2 1)
-                                                   (setf old-eff o2 new-eff n2 hits h2))))
-                                             (cond
-                                               ((zerop hits)
-                                                (format nil "error: old text not found in ~A" path))
-                                               ((> hits 1)
-                                                (format nil "error: old text matched ~D times in ~A; include more context" hits path))
-                                               ((not (%confirm-action confirm :edit
-                                                                      (format nil "edit ~A (~D -> ~D chars)"
-                                                                              path (length old-eff) (length new-eff))))
-                                                "denied by user")
-                                               (t (let ((updated (%replace-once old-eff new-eff orig)))
-                                                    (with-open-file (out full :direction :output
-                                                                              :if-exists :supersede
-                                                                              :external-format :utf-8)
-                                                      (write-string updated out))
-                                                    (format nil "ok: edited ~A (1 replacement)" path)))))
-                                         (error (e) (format nil "error editing ~A: ~A" path (princ-to-string e))))))))))
+                 (let* ((rel (and full (%ws-relpath root full)))
+                        (res (cond
+                               (perr perr)
+                               ((not (%ws-write-allowed-p rel write-scope))
+                                (format nil "error: edit of ~A denied by contract write_scope (~{~A~^, ~})"
+                                        rel write-scope))
+                               ((not (probe-file full)) (format nil "error: file not found: ~A" path))
+                               (t (multiple-value-bind (old new sline eline replace-all aerr)
+                                      (%resolve-edit-args args)
+                                    (if aerr
+                                        aerr
+                                        (handler-case
+                                            (let ((orig (%read-entire-file full)))
+                                              (if (null old)
+                                                  ;; Direct line-range replacement (:start-line N :end-line M :new "...")
+                                                  (multiple-value-bind (updated rerr)
+                                                      (%replace-line-range orig sline eline new)
+                                                    (cond
+                                                      (rerr rerr)
+                                                      ((not (%confirm-action confirm :edit
+                                                                             (format nil "edit ~A lines ~D..~D"
+                                                                                     path sline eline)))
+                                                       "denied by user")
+                                                      (t (with-open-file (out full :direction :output
+                                                                                :if-exists :supersede
+                                                                                :external-format :utf-8)
+                                                           (write-string updated out))
+                                                         (format nil "ok: edited ~A (replaced lines ~D..~D)"
+                                                                 path sline eline))))
+                                                  ;; Search-and-replace (whole file or scoped to :start-line..:end-line)
+                                                  (let* ((spans (when sline (%line-spans orig)))
+                                                         (total (if spans (length spans) 0))
+                                                         (sc-s  (when sline (max 1 (min sline total))))
+                                                         (sc-e  (when sline (max sc-s (min (or eline total) total))))
+                                                         (p-start (if (and spans (plusp total)) (first (aref spans (1- sc-s))) 0))
+                                                         (p-end   (if (and spans (plusp total)) (second (aref spans (1- sc-e))) (length orig)))
+                                                         (scope   (subseq orig p-start p-end))
+                                                         (base-ln (or sc-s 1))
+                                                         (hits (%count-occurrences old scope))
+                                                         (old-eff old)
+                                                         (new-eff new)
+                                                         (rtrim-updated nil))
+                                                    (when (and (zerop hits)
+                                                               (plusp (length old))
+                                                               (char= (char old (1- (length old))) #\Newline))
+                                                      (let* ((o2 (subseq old 0 (1- (length old))))
+                                                             (n2 (if (and (plusp (length new))
+                                                                          (char= (char new (1- (length new))) #\Newline))
+                                                                     (subseq new 0 (1- (length new)))
+                                                                     new))
+                                                             (h2 (%count-occurrences o2 scope)))
+                                                        (when (or (= h2 1) (and replace-all (plusp h2)))
+                                                          (setf old-eff o2 new-eff n2 hits h2))))
+                                                    (when (zerop hits)
+                                                      (multiple-value-bind (upd rhits) (%replace-once-rtrim old new scope)
+                                                        (when (= rhits 1)
+                                                          (setf rtrim-updated upd hits 1))))
+                                                    (cond
+                                                      ((zerop hits)
+                                                       (format nil "error: old text not found in ~A~@[~A~]"
+                                                               path (%edit-mismatch-hint old orig)))
+                                                      ((and (> hits 1) (not replace-all))
+                                                       (let ((lns (%match-line-numbers old-eff scope base-ln)))
+                                                         (format nil "error: old text matched ~D times in ~A (at lines ~{~D~^, ~}); pass :start-line ~D :end-line ~D :new \"...\" or :all t"
+                                                                 hits path lns (first lns)
+                                                                 (+ (first lns) (count #\Newline old-eff)))))
+                                                      ((not (%confirm-action confirm :edit
+                                                                             (format nil "edit ~A (~D -> ~D chars)"
+                                                                                     path (length old-eff) (length new-eff))))
+                                                       "denied by user")
+                                                      (t (let* ((new-scope (cond
+                                                                             (rtrim-updated rtrim-updated)
+                                                                             (replace-all (%replace-all old-eff new-eff scope))
+                                                                             (t (%replace-once old-eff new-eff scope))))
+                                                                (updated (concatenate 'string
+                                                                                      (subseq orig 0 p-start)
+                                                                                      new-scope
+                                                                                      (subseq orig p-end))))
+                                                           (with-open-file (out full :direction :output
+                                                                                     :if-exists :supersede
+                                                                                     :external-format :utf-8)
+                                                             (write-string updated out))
+                                                           (format nil "ok: edited ~A (~D replacement~:p)" path hits)))))))
+                                          (error (e) (format nil "error editing ~A: ~A" path (princ-to-string e))))))))))
                    (%record-tool (format nil "edit_file(~S)" path) res)))))
         (add "RUN_SHELL"
-             "Run a shell command inside workspace with timeout (default 30s). Usage: (run_shell \"python3 -m unittest -v\" [timeout-sec])"
-             (lambda (command &optional (timeout-sec 30))
-               (let ((res (cond
-                            ((not (stringp command)) "error: command must be a string")
-                            ((not (%confirm-action confirm :shell command)) "denied by user")
-                            (t (multiple-value-bind (code out timed-out)
-                                   (%run-shell-raw root command :timeout-sec timeout-sec)
-                                 (if timed-out
-                                     (format nil "TIMEOUT after ~As~%~A" timeout-sec out)
-                                     (format nil "EXIT ~D~%~A" code out)))))))
+             "Run a shell command inside workspace with timeout (default from contract SLA). Usage: (run_shell \"python3 -m unittest -v\" [timeout-sec])"
+             (lambda (command &rest args)
+               (let* ((tmo (%parse-opt-num-arg args '(:timeout :timeout-sec :timeout_sec) (or default-timeout 30)))
+                      (res (cond
+                             ((not (stringp command)) "error: command must be a string")
+                             ((not (%confirm-action confirm :shell command)) "denied by user")
+                             (t (multiple-value-bind (code out timed-out)
+                                    (%run-shell-raw root command :timeout-sec tmo)
+                                  (if timed-out
+                                      (format nil "TIMEOUT after ~As~%~A" tmo out)
+                                      (format nil "EXIT ~D~%~A" code out)))))))
                  (%record-tool (format nil "run_shell(~S)" command) res))))))
     (nreverse tools)))
 
-;;; ---- Delivery Contract schema, serialization, formatting -----------------------------
+;;; ---- Delivery Contract schema, SLA & Delivery/Contact terms --------------------------
+
+(defparameter *default-contract-sla*
+  '(%map
+    :max_steps       20
+    :max_wall_sec    900
+    :max_tokens      40000
+    :cmd_timeout_sec 60
+    :write_scope     ("*"))
+  "Default SLA & governance terms (time, cost/token budget, command timeout, write scope).")
+
+(defparameter *default-contract-delivery*
+  '(%map
+    :effective_at "now"
+    :deadline     ""
+    :background   nil
+    :email        ""
+    :notify_cmd   "")
+  "Default schedule & contact delivery terms.")
+
+(defparameter *contract-sla-schema*
+  '(%map
+    :max_steps       int
+    :max_wall_sec    int
+    :max_tokens      int
+    :cmd_timeout_sec int
+    :write_scope     (string))
+  "Schema for the Contract SLA & Governance block.")
+
+(defparameter *contract-delivery-schema*
+  '(%map
+    :effective_at string
+    :deadline     string
+    :background   bool
+    :email        string
+    :notify_cmd   string)
+  "Schema for the Contract schedule & contact delivery block.")
 
 (defparameter *contract-schema*
-  '(%map
-    :title        string
-    :goal         string
-    :language     string
-    :inputs       (string)
-    :outputs      (string)
-    :deliverables (string)
-    :acceptance   (string)
-    :constraints  (string))
-  "Strict schema for a signed Phase-1 -> Phase-2 Delivery Contract.")
+  (list '%map
+        :title        'string
+        :goal         'string
+        :language     'string
+        :inputs       '(string)
+        :outputs      '(string)
+        :deliverables '(string)
+        :acceptance   '(string)
+        :constraints  '(string)
+        :sla          *contract-sla-schema*
+        :delivery     *contract-delivery-schema*)
+  "Strict schema for a signed Phase-1 -> Phase-2 Delivery Contract (Spec + SLA + Delivery).")
+
+(defun %fill-map-defaults (m defaults)
+  (if (and (consp m) (sym= (car m) "%MAP"))
+      (let ((res (copy-list m)))
+        (loop for (k v) on (cdr defaults) by #'cddr
+              unless (loop for (ek ev) on (cdr res) by #'cddr
+                           when (eq ek k) return t)
+                do (setf res (append res (list k v))))
+        res)
+      (copy-list defaults)))
+
+(defun %normalize-sla (sla)
+  "Fill missing SLA keys from *DEFAULT-CONTRACT-SLA*."
+  (%fill-map-defaults sla *default-contract-sla*))
+
+(defun %normalize-delivery (deliv)
+  "Fill missing Delivery keys from *DEFAULT-CONTRACT-DELIVERY*."
+  (%fill-map-defaults deliv *default-contract-delivery*))
+
+(defun normalize-contract (contract)
+  "Ensure CONTRACT carries complete :SLA and :DELIVERY blocks (populating defaults for legacy contracts)."
+  (if (and (consp contract) (sym= (car contract) "%MAP"))
+      (let ((has-sla nil) (has-deliv nil) (acc '()))
+        (loop for (k v) on (cdr contract) by #'cddr do
+          (cond ((eq k :sla)      (setf has-sla t)   (push k acc) (push (%normalize-sla v) acc))
+                ((eq k :delivery) (setf has-deliv t) (push k acc) (push (%normalize-delivery v) acc))
+                (t                (push k acc)       (push v acc))))
+        (unless has-sla
+          (push :sla acc) (push (copy-list *default-contract-sla*) acc))
+        (unless has-deliv
+          (push :delivery acc) (push (copy-list *default-contract-delivery*) acc))
+        ;; Rebuild plist in original order
+        (let ((pairs '()))
+          (loop for (v k) on acc by #'cddr do (push (cons k v) pairs))
+          (cons '%map (loop for (k . v) in pairs append (list k v)))))
+      contract))
+
+(defun %update-contract-field (contract section key value)
+  "Return a copy of normalized CONTRACT with SECTION (e.g. :SLA or :DELIVERY) KEY set to VALUE."
+  (let* ((c (normalize-contract contract))
+         (sec (copy-list (%mget c section)))
+         (updated-sec (cons '%map
+                            (loop for (k v) on (cdr sec) by #'cddr
+                                  append (list k (if (eq k key) value v))))))
+    (cons '%map (loop for (k v) on (cdr c) by #'cddr
+                      append (list k (if (eq k section) updated-sec v))))))
+
+;;; ---- Time parsing & acceptance-command sanity checks ---------------------------------
+
+(defun format-universal-time (ut)
+  "Format universal time UT in local time as \"YYYY-MM-DD HH:MM:SS\"."
+  (multiple-value-bind (sec min hr day mo yr) (decode-universal-time ut)
+    (format nil "~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D:~2,'0D" yr mo day hr min sec)))
+
+(defun %parse-digits-range (s start end)
+  (and (<= 0 start) (<= end (length s)) (< start end)
+       (every #'digit-char-p (subseq s start end))
+       (parse-integer s :start start :end end)))
+
+(defun parse-contract-time (spec &optional (now (get-universal-time)))
+  "Parse a contract time spec into local universal-time:
+     \"\" | \"now\"               -> NOW
+     \"+30s\" | \"+15m\" | \"+2h\" | \"+1d\" -> NOW + delta
+     \"HH:MM\"                    -> next occurrence of local HH:MM
+     \"YYYY-MM-DD HH:MM[:SS]\"    -> exact local wall time (also accepts 'T' separator)
+   Returns (values universal-time error-or-nil)."
+  (unless (stringp spec)
+    (return-from parse-contract-time (values nil "time spec must be a string")))
+  (let ((s (%trim-ws spec)))
+    (cond
+      ((or (string= s "") (string-equal s "now"))
+       (values now nil))
+      ;; Relative offset: +Ns, +Nm, +Nh, +Nd
+      ((and (>= (length s) 3) (char= (char s 0) #\+))
+       (let* ((unit (char-downcase (char s (1- (length s)))))
+              (num (%parse-digits-range s 1 (1- (length s))))
+              (mult (case unit (#\s 1) (#\m 60) (#\h 3600) (#\d 86400) (otherwise nil))))
+         (if (and num mult (plusp num))
+             (values (+ now (* num mult)) nil)
+             (values nil (format nil "invalid relative time ~S (expected +15m, +2h, +30s, +1d)" spec)))))
+      ;; Time-of-day: HH:MM
+      ((and (= (length s) 5) (char= (char s 2) #\:))
+       (let ((hh (%parse-digits-range s 0 2))
+             (mm (%parse-digits-range s 3 5)))
+         (if (and hh mm (<= 0 hh 23) (<= 0 mm 59))
+             (multiple-value-bind (csec cmin chr cday cmo cyr) (decode-universal-time now)
+               (declare (ignore csec cmin chr))
+               (let ((t0 (encode-universal-time 0 mm hh cday cmo cyr)))
+                 (values (if (<= t0 now) (+ t0 86400) t0) nil)))
+             (values nil (format nil "invalid HH:MM time ~S" spec)))))
+      ;; Full local timestamp: YYYY-MM-DD HH:MM or YYYY-MM-DDTHH:MM[:SS]
+      ((and (or (= (length s) 16) (= (length s) 19))
+            (char= (char s 4) #\-) (char= (char s 7) #\-)
+            (member (char s 10) '(#\Space #\T #\t))
+            (char= (char s 13) #\:)
+            (or (= (length s) 16) (char= (char s 16) #\:)))
+       (let ((yr (%parse-digits-range s 0 4))
+             (mo (%parse-digits-range s 5 7))
+             (dy (%parse-digits-range s 8 10))
+             (hh (%parse-digits-range s 11 13))
+             (mm (%parse-digits-range s 14 16))
+             (ss (if (= (length s) 19) (%parse-digits-range s 17 19) 0)))
+         (if (and yr mo dy hh mm ss
+                  (<= 1900 yr 2200) (<= 1 mo 12) (<= 1 dy 31)
+                  (<= 0 hh 23) (<= 0 mm 59) (<= 0 ss 59))
+             (handler-case (values (encode-universal-time ss mm hh dy mo yr) nil)
+               (error (e) (values nil (format nil "invalid date ~S: ~A" spec e))))
+             (values nil (format nil "invalid timestamp ~S" spec)))))
+      (t (values nil (format nil "unrecognized time format ~S (use \"now\", \"+30m\", \"23:00\", or \"YYYY-MM-DD HH:MM\")" spec))))))
+
+(defun %split-shell-segments (cmd)
+  "Split shell command CMD on ';', '&', '|' into trimmed command segments."
+  (let ((segs '()) (start 0) (n (length cmd)))
+    (loop for i from 0 to n do
+      (when (or (= i n) (member (char cmd i) '(#\; #\& #\|)))
+        (let ((seg (%trim-ws (subseq cmd start i))))
+          (when (plusp (length seg)) (push seg segs)))
+        (setf start (1+ i))))
+    (nreverse segs)))
+
+(defun %bad-acceptance-cd-path (cmd)
+  "If acceptance command CMD contains `cd /abs/path` to a non-existent directory (e.g.
+   hallucinated Docker `/workspace`), return that bogus path string; else NIL."
+  (dolist (seg (%split-shell-segments (or cmd "")) nil)
+    (when (and (>= (length seg) 4)
+               (string-equal seg "cd" :end1 2)
+               (member (char seg 2) '(#\Space #\Tab)))
+      (let* ((rest (%trim-ws (subseq seg 3)))
+             (tok (%first-token rest))
+             (clean (string-trim '(#\" #\') tok)))
+        (when (and (plusp (length clean))
+                   (char= (char clean 0) #\/)
+                   (not (probe-file clean)))
+          (return clean))))))
+
+(defun %valid-email-p (s)
+  (let ((t1 (%trim-ws (or s ""))))
+    (or (string= t1 "")
+        (and (position #\@ t1)
+             (not (find-if (lambda (c) (member c '(#\Space #\Tab #\Newline #\Return))) t1))))))
 
 (defun validate-contract (contract)
-  "Validate CONTRACT against *CONTRACT-SCHEMA* plus non-empty deliverables/acceptance."
-  (multiple-value-bind (ok reason field) (validate *contract-schema* contract)
-    (cond
-      ((not ok) (values nil reason field))
-      ((null (%mget contract :deliverables))
-       (values nil :empty-deliverables :deliverables))
-      ((null (%mget contract :acceptance))
-       (values nil :empty-acceptance :acceptance))
-      (t (values t nil nil)))))
+  "Validate CONTRACT against *CONTRACT-SCHEMA* (auto-normalizing missing :SLA/:DELIVERY) plus:
+   - non-empty deliverables & acceptance
+   - positive numeric SLA bounds
+   - no hallucinated non-existent `cd /...` paths in acceptance commands
+   - valid effective_at / deadline times and email format."
+  (let ((c (normalize-contract contract)))
+    (multiple-value-bind (ok reason field) (validate *contract-schema* c)
+      (let ((sla (and ok (%mget c :sla)))
+            (deliv (and ok (%mget c :delivery))))
+        (cond
+          ((not ok) (values nil reason field))
+          ((null (%mget c :deliverables))
+           (values nil :empty-deliverables :deliverables))
+          ((null (%mget c :acceptance))
+           (values nil :empty-acceptance :acceptance))
+          ((some #'%bad-acceptance-cd-path (%mget c :acceptance))
+           (values nil :bad-acceptance-path :acceptance))
+          ((not (and (plusp (%mget sla :max_steps))
+                     (plusp (%mget sla :max_wall_sec))
+                     (plusp (%mget sla :max_tokens))
+                     (plusp (%mget sla :cmd_timeout_sec))))
+           (values nil :invalid-sla :sla))
+          ((multiple-value-bind (ut err) (parse-contract-time (%mget deliv :effective_at))
+             (declare (ignore ut)) err)
+           (values nil :invalid-effective-at :delivery))
+          ((and (plusp (length (%trim-ws (%mget deliv :deadline))))
+                (multiple-value-bind (ut err) (parse-contract-time (%mget deliv :deadline))
+                  (declare (ignore ut)) err))
+           (values nil :invalid-deadline :delivery))
+          ((not (%valid-email-p (%mget deliv :email)))
+           (values nil :invalid-email :delivery))
+          (t (values t nil nil)))))))
 
 (defun format-contract (contract)
-  "Render a Contract %map into a readable multi-section summary."
+  "Render a Contract %map (Spec + SLA + Delivery/Contact) into a readable multi-section summary."
+  (let* ((c (normalize-contract contract))
+         (sla (%mget c :sla))
+         (deliv (%mget c :delivery)))
+    (with-output-to-string (s)
+      (format s "============================================================~%")
+      (format s "  交付合同 / DELIVERY CONTRACT: ~A~%" (%mget c :title))
+      (format s "============================================================~%")
+      (format s "目标 (Goal):~%  ~A~%~%" (%mget c :goal))
+      (format s "目标语言 (Language): ~A~%~%" (%mget c :language))
+      (format s "输入规范 (Inputs):~%~{  - ~A~%~}~%" (%mget c :inputs))
+      (format s "输出规范 (Outputs):~%~{  - ~A~%~}~%" (%mget c :outputs))
+      (format s "交付文件 (Deliverables):~%~{  - ~A~%~}~%" (%mget c :deliverables))
+      (format s "验收命令 (Acceptance Commands):~%~{  $ ~A~%~}~%" (%mget c :acceptance))
+      (format s "边界约束 (Constraints):~%~{  - ~A~%~}~%" (%mget c :constraints))
+      (format s "履约条款 (SLA & Governance):~%")
+      (format s "  - 最大轮次 (max_steps):       ~D~%" (%mget sla :max_steps))
+      (format s "  - 总工期上限 (max_wall_sec):  ~Ds~%" (%mget sla :max_wall_sec))
+      (format s "  - 算力预算 (max_tokens):      ~D tokens~%" (%mget sla :max_tokens))
+      (format s "  - 单命令超时 (cmd_timeout):   ~Ds~%" (%mget sla :cmd_timeout_sec))
+      (format s "  - 写入范围 (write_scope):     ~{~A~^, ~}~%~%" (%mget sla :write_scope))
+      (format s "生效与通知 (Schedule & Contact):~%")
+      (format s "  - 生效时间 (effective_at):    ~A~%" (%mget deliv :effective_at))
+      (format s "  - 截止时间 (deadline):        ~A~%"
+              (if (plusp (length (%trim-ws (%mget deliv :deadline)))) (%mget deliv :deadline) "(none)"))
+      (format s "  - 后台运行 (background):      ~A~%" (if (%mget deliv :background) "yes" "no"))
+      (format s "  - 通知邮箱 (email):           ~A~%"
+              (if (plusp (length (%trim-ws (%mget deliv :email)))) (%mget deliv :email) "(none)"))
+      (when (plusp (length (%trim-ws (%mget deliv :notify_cmd))))
+        (format s "  - 通知命令 (notify_cmd):      ~A~%" (%mget deliv :notify_cmd)))
+      (format s "============================================================"))))
+
+(defun format-ledger (ledger)
+  "Render a Contract Settlement Ledger %map into a concise billing/SLA summary."
   (with-output-to-string (s)
-    (format s "============================================================~%")
-    (format s "  交付合同 / DELIVERY CONTRACT: ~A~%" (%mget contract :title))
-    (format s "============================================================~%")
-    (format s "目标 (Goal):~%  ~A~%~%" (%mget contract :goal))
-    (format s "目标语言 (Language): ~A~%~%" (%mget contract :language))
-    (format s "输入规范 (Inputs):~%~{  - ~A~%~}~%" (%mget contract :inputs))
-    (format s "输出规范 (Outputs):~%~{  - ~A~%~}~%" (%mget contract :outputs))
-    (format s "交付文件 (Deliverables):~%~{  - ~A~%~}~%" (%mget contract :deliverables))
-    (format s "验收命令 (Acceptance Commands):~%~{  $ ~A~%~}~%" (%mget contract :acceptance))
-    (format s "边界约束 (Constraints):~%~{  - ~A~%~}" (%mget contract :constraints))
-    (format s "============================================================")))
+    (format s "--- 履约账单 / CONTRACT LEDGER ---~%")
+    (format s "  状态 (Status):   ~A~%" (%mget ledger :status))
+    (format s "  步数 (Steps):    ~D / ~D~%" (%mget ledger :steps) (%mget ledger :max_steps))
+    (format s "  算力 (Tokens):   ~D / ~D~%" (%mget ledger :tokens) (%mget ledger :max_tokens))
+    (format s "  耗时 (Elapsed):  ~,1Fs / ~Ds~%" (%mget ledger :elapsed_sec) (%mget ledger :max_wall_sec))
+    (format s "----------------------------------")))
 
 (defun save-contract (contract path)
-  "Persist CONTRACT as a readable homoiconic S-expression data file at PATH."
-  (ensure-directories-exist path)
-  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
-    (let ((*print-pretty* t) (*print-case* :downcase) (*package* (find-package :ailisp)))
-      (format out ";;;; ailisp signed delivery contract~%")
-      (write contract :stream out :readably nil :escape t)
-      (terpri out)))
-  path)
+  "Persist normalized CONTRACT as a readable homoiconic S-expression data file at PATH."
+  (let ((c (normalize-contract contract)))
+    (ensure-directories-exist path)
+    (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+      (let ((*print-pretty* t) (*print-case* :downcase) (*package* (find-package :ailisp)))
+        (format out ";;;; ailisp signed delivery contract~%")
+        (write c :stream out :readably nil :escape t)
+        (terpri out)))
+    path))
 
 (defun load-contract (path)
-  "Load and validate a Delivery Contract from PATH. Signals error if invalid."
+  "Load, normalize, and validate a Delivery Contract from PATH. Signals error if invalid."
   (let* ((*read-eval* nil)
          (*readtable* *ailisp-data-readtable*)
          (*package* (find-package :ailisp))
-         (form (with-open-file (in path :direction :input :external-format :utf-8)
-                 (read in nil nil))))
+         (raw (with-open-file (in path :direction :input :external-format :utf-8)
+                (read in nil nil)))
+         (form (normalize-contract raw)))
     (multiple-value-bind (ok reason field) (validate-contract form)
       (unless ok
-        (error "invalid contract in ~A: ~A (~A)" path reason field))
+        (if (eq reason :bad-acceptance-path)
+            (let ((bad (some #'%bad-acceptance-cd-path (%mget form :acceptance))))
+              (error "invalid contract in ~A: acceptance command has non-existent path ~S (omit `cd ~A && `; commands already run inside workspace)"
+                     path bad bad))
+            (error "invalid contract in ~A: ~A (~A)" path reason field)))
       form)))
 
 (defun %extract-contract-json (text)
-  "Extract and validate a ```contract ... ``` (or ```json ... ```) block from TEXT.
+  "Extract, normalize, and validate a ```contract ... ``` (or ```json ... ```) block from TEXT.
    Returns (values contract ok reason)."
   (let* ((clean (%strip-think (or text "")))
          (lines (%coder-split-lines clean))
@@ -934,18 +1412,110 @@
                 (member (string-downcase (%trim-ws after)) '("contract" "json") :test #'string=))
            (setf in-fence t fence-len bt buf nil)))))
     (dolist (cand (nreverse cands))
-      (let ((decoded (ignore-errors (%kw-keys (json-decode cand)))))
+      (let ((decoded (ignore-errors (normalize-contract (%kw-keys (json-decode cand))))))
         (when decoded
           (multiple-value-bind (ok reason) (validate-contract decoded)
             (when ok (return-from %extract-contract-json (values decoded t nil)))
             (return-from %extract-contract-json (values nil nil reason))))))
     (values nil nil :no-contract)))
 
+;;; ---- Delivery notifications (receipt file + sendmail + optional notify_cmd) ----------
+
+(defun %sanitize-header (s)
+  (remove-if (lambda (c) (member c '(#\Return #\Newline))) (or s "")))
+
+(defun %find-sendmail ()
+  (or (find-if #'probe-file '("/usr/sbin/sendmail" "/usr/bin/sendmail"))
+      "sendmail"))
+
+(defun %send-via-sendmail (to subject body)
+  "Send a UTF-8 plain-text email via local sendmail -t (no shell involved).
+   Returns (values ok-p detail)."
+  (let* ((bin (%find-sendmail))
+         (msg (format nil "To: ~A~%Subject: ~A~%MIME-Version: 1.0~%Content-Type: text/plain; charset=UTF-8~%Content-Transfer-Encoding: 8bit~%~%~A~%"
+                      (%sanitize-header to) (%sanitize-header subject) body)))
+    (handler-case
+        (let ((out (make-string-output-stream)))
+          (with-input-from-string (in msg)
+            (let ((proc (sb-ext:run-program bin (list "-t")
+                                            :search t :input in :output out :error :output
+                                            :external-format :utf-8)))
+              (let ((code (sb-ext:process-exit-code proc))
+                    (txt (%trim-ws (get-output-stream-string out))))
+                (if (zerop code)
+                    (values t (format nil "sent via ~A to ~A" bin to))
+                    (values nil (format nil "sendmail exit ~D~@[: ~A~]" code (and (plusp (length txt)) txt))))))))
+      (error (e)
+        (values nil (format nil "sendmail error: ~A" (princ-to-string e)))))))
+
+(defvar *contract-mailer* #'%send-via-sendmail
+  "Function (to subject body) => (values ok-p detail) used to send contract delivery emails.
+   Rebindable in deterministic tests without sending real mail.")
+
+(defun deliver-contract-report (contract workspace status summary report ledger &key (verbose t))
+  "Persist `<workspace>/.ailisp-delivery-report.txt` and dispatch any configured email
+   (via *CONTRACT-MAILER* / sendmail) or notify_cmd. Returns (values report-path notify-status)."
+  (declare (ignore ledger))
+  (let* ((c (normalize-contract contract))
+         (deliv (%mget c :delivery))
+         (title (%mget c :title))
+         (email (%trim-ws (%mget deliv :email)))
+         (ncmd  (%trim-ws (%mget deliv :notify_cmd)))
+         (root (%ws-root workspace))
+         (rpath (concatenate 'string root ".ailisp-delivery-report.txt"))
+         (body (format nil "合同标题: ~A~%工作目录: ~A~%完成时间: ~A~%交付状态: ~A~%~@[交付摘要: ~A~%~]~%~A~%"
+                       title root (format-universal-time (get-universal-time))
+                       status summary report))
+         (notes '()))
+    (ignore-errors
+      (with-open-file (out rpath :direction :output :if-exists :supersede :external-format :utf-8)
+        (write-string body out)))
+    (when (plusp (length email))
+      (let ((subj (format nil "[ailisp] ~A: ~A" status title)))
+        (multiple-value-bind (ok detail) (funcall *contract-mailer* email subj body)
+          (push detail notes)
+          (when verbose
+            (format t "~&[notify] ~A~%" (if ok detail (format nil "email failed (~A)" detail)))))))
+    (when (plusp (length ncmd))
+      (let ((wrapped (format nil "AILISP_STATUS=~S AILISP_TITLE=~S AILISP_REPORT_FILE=~S ~A"
+                             (string status) title rpath ncmd)))
+        (multiple-value-bind (code out) (%run-shell-raw root wrapped :timeout-sec 30)
+          (let ((msg (format nil "notify_cmd exit=~D~@[ (~A)~]" code (and (plusp (length (%trim-ws out))) (%trim-ws out)))))
+            (push msg notes)
+            (when verbose (format t "~&[notify] ~A~%" msg))))))
+    (values rpath (format nil "~{~A~^; ~}" (nreverse notes)))))
+
+(defun %ailisp-runner-script ()
+  "Locate run-coder.lisp relative to the loaded ailisp ASDF system (or current directory)."
+  (let* ((sys (and (find-package :asdf)
+                   (ignore-errors (uiop:symbol-call :asdf :system-source-directory "ailisp"))))
+         (cand (and sys (merge-pathnames "run-coder.lisp" sys))))
+    (namestring (if (and cand (probe-file cand))
+                    (truename cand)
+                    (merge-pathnames "run-coder.lisp" *default-pathname-defaults*)))))
+
+(defun spawn-background-contract (contract workspace &key contract-path strict)
+  "Persist CONTRACT and launch a detached background SBCL runner executing Phase 2.
+   Logs go to `<workspace>/.ailisp-run.log`. Returns (values pid log-path contract-path)."
+  (let* ((root (%ws-root workspace))
+         (cpath (or contract-path (concatenate 'string root ".ailisp-contract.lisp")))
+         (logpath (concatenate 'string root ".ailisp-run.log"))
+         (runner (%ailisp-runner-script))
+         (strict-flag (if strict "--strict" ""))
+         (cmd (format nil "nohup sbcl --script \"$1\" --ws \"$2\" --contract \"$3\" --exec-now ~A > \"$4\" 2>&1 < /dev/null & echo $!"
+                      strict-flag))
+         (out (make-string-output-stream)))
+    (save-contract contract cpath)
+    (sb-ext:run-program "/bin/sh" (list "-c" cmd "_" runner root cpath logpath)
+                        :output out :error :output :external-format :utf-8)
+    (let ((pid (parse-integer (%trim-ws (get-output-stream-string out)) :junk-allowed t)))
+      (values pid logpath cpath))))
+
 ;;; ---- Phase 1: Contract Negotiation ---------------------------------------------------
 
 (defparameter *negotiate-system-prompt*
   "你是资深 EDA 软件架构师，当前处于【阶段 1：合同签订 (Contract Negotiation)】。
-你的目标是和用户对齐需求，在进入实现阶段前签下一份清晰、可验证的【交付合同】。
+你的目标是和用户轻松对齐需求，在进入实现阶段前签下一份清晰、可验证的【交付合同】。
 
 只读探查工具（如需调用，回复里直接输出对应 S-expression，拿到观察结果后再回答用户）：
   (list_files) / (list_files \"subdir\")
@@ -954,18 +1524,27 @@
   (kb_search \"query\" [k])
   (skill_lint :file \"path.il\")
 
-工作方式：
-1. 聚焦 2~5 个最关键的 EDA / 工程边界问题向用户确认（文件格式、引脚顺序、单位精度、边界条件、目标语言与验收命令）。
-2. 本阶段只产出规格讨论与合同草案，把正式编码留到签字后的阶段 2。
-3. 当需求明确（或用户要求起草合同）时，简明总结要点，并在末尾附上严格包含以下 8 个字段的 ```contract JSON 代码块：
+沟通节奏（减轻用户心智负担）：
+1. 每次回复只确认【1 个】最关键的规格问题，使用开放式序号（如 `[确认 #1]`、`[确认 #2]`），根据任务复杂度和用户补充动态决定需要确认几条；给出 2~3 个简短选项并把最合理的默认方案放第 1 项标明 `(推荐)`，让用户回一个数字或直接说出自己的想法就能推进。
+2. 当用户提出选项之外的特殊要求时，优先完整吸收进需求；若新要求引入了关键边界歧义，就围绕它动态追问 1 题确认清楚。
+3. 所有关键边界都对齐后（或用户说“其余按推荐” / “出合同”），简明总结已确认的全部要点，并在末尾附上严格包含以下 10 个字段的 ```contract JSON 代码块：
    - title (string): 任务标题
    - goal (string): 核心目标
    - language (string): 目标语言，如 \"python\"、\"skill\"、\"lisp\" 或 \"python+skill\"
    - inputs (string[]): 输入格式、单位、示例约定
    - outputs (string[]): 输出格式、数值/结构语义
    - deliverables (string[]): 必须交付的相对文件路径列表（含实现文件与测试文件）
-   - acceptance (string[]): 可直接在工作目录执行且退出码为 0 的 Shell 验收命令列表
-   - constraints (string[]): 必须遵守的约束与边界条件")
+   - acceptance (string[]): 直接在工作目录根目录运行的相对 Shell 验收命令（如 \"python3 -m unittest tests.test_xxx -v\"；运行器已在工作目录内，直接写命令本身即可）
+   - constraints (string[]): 必须遵守的约束与边界条件
+   - sla (object): 履约与成本条款，默认 {\"max_steps\": 20, \"max_wall_sec\": 300, \"max_tokens\": 40000, \"cmd_timeout_sec\": 60, \"write_scope\": [\"*\"]}
+   - delivery (object): 生效时间与通知联系方式，默认 {\"effective_at\": \"now\", \"deadline\": \"\", \"background\": false, \"email\": \"\", \"notify_cmd\": \"\"}（支持如 \"23:00\" / \"+30m\" / \"2026-12-29 23:00\" 定时后台生效及完成后 sendmail 发通知邮件）
+4. 本阶段只产出逐条确认与合同草案，把正式编码留到签字后的阶段 2。
+
+正面提问示范（每次只问这一题）：
+[确认 #1] 串联 MOS 归并的尺寸条件采用哪种？
+  1) 同 model/G/B 且等效宽 W*m 相等，合并后 L = L1 + L2、m = 1 (推荐)
+  2) 允许不同 W，按串联等效公式折算
+（回复编号或直接补充你的特殊要求；想跳过剩余项直接出合同可输入“其余按推荐”或 /draft）")
 
 (defun draft-contract (request &key workspace history (model *model*))
   "Synthesize a strictly schema-validated Delivery Contract %map from REQUEST and optional
@@ -978,23 +1557,31 @@
                              "Workspace is currently empty."))))
          (prompt (format nil "~@[~A~%~%~]基于以上对话和需求，生成最终的【交付合同】JSON。~%~
                               要求：~%~
-                              1. deliverables 必须列出所有要生成的相对文件路径（至少包含实现文件和测试文件）。~%~
-                              2. acceptance 必须是可在工作目录中直接运行的 Shell 验收命令（如 \"python3 -m unittest test_xxx.py -v\"），退出码 0 才算通过。~%~
+                              1. deliverables 列出所有要生成的相对文件路径（含实现文件与测试文件）。~%~
+                              2. acceptance 直接写可在工作目录根目录执行的相对 Shell 验收命令（如 \"python3 -m unittest tests.test_xxx -v\"；执行环境当前目录就是工作目录根目录，直接写命令本身）。~%~
                               3. 所有细节（格式、单位、边界条件、约束）要具体、无歧义。~%~
+                              4. sla 字段填写履约条款（默认 max_steps=20, max_wall_sec=300, max_tokens=40000, cmd_timeout_sec=60, write_scope=[\"*\"]；若对话中有指定工期/预算/写入范围则按对话填写）。~%~
+                              5. delivery 字段填写生效与通知条款（默认 effective_at=\"now\", deadline=\"\", background=false, email=\"\", notify_cmd=\"\"；若对话中有指定生效时间、截止时间、后台运行或通知邮箱则按对话填写）。~%~
                               ~@[当前需求补充：~A~]"
-                         ws-summary request)))
-    (let ((contract (ai prompt
-                        :model model
-                        :history history
-                        :system "You are an EDA software architect producing a strict JSON Delivery Contract. Output ONLY valid JSON matching the exact schema."
-                        :into *contract-schema*
-                        :format :json
-                        :params '(:temp 0 :max-tokens 2048)
-                        :max-retries 3)))
-      (multiple-value-bind (ok reason field) (validate-contract contract)
-        (unless ok
-          (error 'ai-error :reason (or reason field :invalid-contract)))
-        contract))))
+                         ws-summary request))
+         (extra-hint nil))
+    (dotimes (attempt 2)
+      (let* ((full-prompt (if extra-hint (format nil "~A~%~%~A" prompt extra-hint) prompt))
+             (contract (ai full-prompt
+                           :model model
+                           :history history
+                           :system "You are an EDA software architect producing a strict JSON Delivery Contract. Output ONLY valid JSON matching the exact schema."
+                           :into *contract-schema*
+                           :format :json
+                           :params '(:temp 0 :max-tokens 2048)
+                           :max-retries 3)))
+        (multiple-value-bind (ok reason field) (validate-contract contract)
+          (when ok (return-from draft-contract contract))
+          (if (and (eq reason :bad-acceptance-path) (zerop attempt))
+              (let ((bad (some #'%bad-acceptance-cd-path (%mget contract :acceptance))))
+                (setf extra-hint
+                      (format nil "Correction: acceptance command referenced non-existent directory ~S. Commands already run with cwd = workspace root, so write relative commands directly (e.g. \"python3 -m unittest ...\")." bad)))
+              (error 'ai-error :reason (or reason field :invalid-contract))))))))
 
 (defun %sign-command-p (line)
   (let ((low (string-downcase (%trim-ws line))))
@@ -1077,6 +1664,7 @@
          (pending initial-request))
     (format out "~&~%=== 阶段 1：合同签订 (Contract Negotiation) ===~%")
     (format out "工作目录: ~A~%" root)
+    (format out "提示: 逐条确认，直接回选项编号（如 1）即可；输入“其余按推荐”或 /draft 立即起草合同~%")
     (format out "命令: /draft 起草合同 | /show 查看草案 | /sign 签字并开始执行 | /quit 退出~%~%")
     (loop
       (let ((line (if pending
@@ -1189,33 +1777,37 @@ AVAILABLE TOOLS (invoke as Common Lisp S-expressions):
 RESPONSE FORMAT (output ONLY S-expressions and matching ```block:ID fences):
 - Begin line 1 directly with `(` (your S-expression tool call).
 - Write ONE clean, concise source file per turn (typically 120-250 lines). Batch quick read/edit/test calls with `(progn ...)`.
-- Pass file contents via `:block \"id\"` paired with a raw ```block:id ... ``` fence immediately after the S-expression in the same reply.
+- Pass file contents to `write_file` via `:block \"id\"` paired with a raw ```block:id ... ``` fence immediately after the S-expression in the same reply.
 - Verify Cadence SKILL (.il) files with `(skill_lint :file \"foo.il\")` and `(skill_run :file \"foo.il\" \"(proc arg)\")`.
 - Query `(kb_search \"query\")` when you need EDA / SKILL reference notes from hiai-core.
+- End every reply with a line containing only `;;; END` right after your tool call (and any ```block:id fences used by `write_file`/`edit_file`), then wait for the real tool output in the next turn.
 - Once every deliverable exists and every acceptance command exits 0, finish with `(done \"summary\")` (the harness independently re-runs all checks).
 
 POSITIVE EXAMPLES:
 
-Example 1 -- write one file:
+Example 1 -- inspect relevant files in one batched turn and wait for real output:
+(progn
+  (read_file \"tests/test_adder.py\" 1 80)
+  (read_file \"src/adder.py\" 1 120))
+;;; END
+
+Example 2 -- write one file:
 (write_file \"adder.py\" :block \"b1\")
 ```block:b1
 def add(a: int, b: int) -> int:
     return a + b
 ```
+;;; END
 
-Example 2 -- edit a file and run tests in one turn:
+Example 3 -- edit a file and run tests in one turn:
 (progn
-  (edit_file \"adder.py\" :old-block \"o1\" :new-block \"n1\")
+  (edit_file \"adder.py\" \"    return a - b\" \"    return a + b\")
   (run_shell \"python3 -m unittest test_adder -v\"))
-```block:o1
-    return a - b
-```
-```block:n1
-    return a + b
-```
+;;; END
 
-Example 3 -- finish after all acceptance checks pass:
-(done \"Implemented adder.py and test_adder.py; all unit tests pass.\")"
+Example 4 -- finish after all acceptance checks pass:
+(done \"Implemented adder.py and test_adder.py; all unit tests pass.\")
+;;; END"
           (mapcar (lambda (tt)
                     (format nil "  (~(~A~) ...) -- ~A" (tool-name tt) (tool-doc tt)))
                   tools)))
@@ -1261,146 +1853,322 @@ Example 3 -- finish after all acceptance checks pass:
                      (cdr *turn-trace*))))))))
     (values done-p done-summary (nreverse (cdr *turn-trace*)))))
 
-(defun execute-contract (contract workspace &key (model *model*) (max-steps 20)
-                                                 (timeout-sec 60) (max-tokens 6144)
-                                                 confirm (kb t) (skill t) (verbose t))
+(defun %make-ledger (status steps max-steps tokens max-tokens elapsed max-wall)
+  (list '%map
+        :status       status
+        :steps        steps
+        :max_steps    max-steps
+        :tokens       tokens
+        :max_tokens   max-tokens
+        :elapsed_sec  elapsed
+        :max_wall_sec max-wall))
+
+(defun %wait-until-effective (target-ut &key (verbose t))
+  "Sleep cleanly in bounded intervals until local universal time reaches TARGET-UT."
+  (let ((now (get-universal-time)))
+    (when (> target-ut now)
+      (when verbose
+        (format t "~&[scheduled] 合同将于 ~A 生效（约 ~Ds 后），等待中...~%"
+                (format-universal-time target-ut) (- target-ut now))
+        (force-output))
+      (loop
+        (let ((rem (- target-ut (get-universal-time))))
+          (when (<= rem 0) (return))
+          (sleep (min 10 rem))))
+      (when verbose
+        (format t "~&[scheduled] 已到生效时间 ~A，开始履约执行！~%"
+                (format-universal-time (get-universal-time)))
+        (force-output)))))
+
+(defun execute-contract (contract workspace &key (model *model*) max-steps
+                                                 timeout-sec max-wall-sec max-tokens-total
+                                                 (max-tokens 6144) confirm (kb t) (skill t)
+                                                 (notify t) (verbose t))
   "Phase 2 autonomous execution of a validated CONTRACT inside WORKSPACE.
-   Loops through S-expr tool calls until `(done ...)` passes VERIFY-CONTRACT or MAX-STEPS is hit.
-   Returns (values status summary verification-report steps-used)."
-  (multiple-value-bind (valid reason field) (validate-contract contract)
-    (unless valid
-      (error "cannot execute invalid contract: ~A (~A)" reason field)))
-  (let* ((*http-timeout* (max *http-timeout* 180))
-         (root (%ws-root workspace))
-         (tools (coder-tools root :readonly nil :confirm confirm :kb kb :skill skill))
-         (name-strs (mapcar (lambda (tt) (symbol-name (tool-name tt))) tools))
-         (sys (%coder-system-prompt tools))
-         (existing (%walk-workspace-files root root 100))
-         (first-deliv (or (first (%mget contract :deliverables)) "main.py"))
-         (init-prompt (format nil "Execute the following signed Delivery Contract inside the workspace:~%~%~A~%~%Existing workspace files:~%~A~%~%Start by creating the deliverables and running the acceptance tests.~@[~%Begin line 1 directly with `(` -- for example:~%(write_file ~S :block \"b1\")~%```block:b1~%...~%```~]"
-                              (format-contract contract)
-                              (if existing
-                                  (format nil "~{  - ~A~%~}" existing)
-                                  "  (empty workspace)")
-                              (and (%compat-p :prompt-hints) first-deliv)))
-         (history nil)
-         (next-prompt init-prompt)
-         (consecutive-errors 0)
-         (consecutive-model-errors 0))
-    (when verbose
-      (format t "~&=== 阶段 2：合同履约执行 (Contract Execution) ===~%工作目录: ~A~%交付目标: ~{~A~^, ~}~%~%"
-              root (%mget contract :deliverables)))
-    (dotimes (step max-steps)
-      (let* ((temp (if (and (%compat-p :temp-escalate) (plusp consecutive-errors))
-                       (min 0.4 (* consecutive-errors 0.2))
-                       0))
-             (raw (handler-case
-                      (llm next-prompt :model model :history history :system sys
-                           :params (list :temp temp :max-tokens max-tokens))
-                    (error (e)
-                      (when verbose (format t "~&[step ~D] model error: ~A~%" (1+ step) e))
-                      nil))))
-        (if (or (null raw) (string= (%trim-ws raw) ""))
-            (progn
-              (incf consecutive-errors)
-              (incf consecutive-model-errors)
+   Respects schedule (:effective_at / :deadline), enforces SLA (:max_steps, :max_wall_sec,
+   :max_tokens, :cmd_timeout_sec, :write_scope), verifies all deliverables & acceptance commands,
+   and dispatches delivery receipt + sendmail/notify_cmd notifications.
+   Returns (values status summary report-with-ledger steps-used ledger)."
+  (let ((c (normalize-contract contract)))
+    (multiple-value-bind (valid reason field) (validate-contract c)
+      (unless valid
+        (error "cannot execute invalid contract: ~A (~A)" reason field)))
+    (let* ((*http-timeout* (max *http-timeout* 180))
+           (sla (%mget c :sla))
+           (deliv (%mget c :delivery))
+           (eff-ut (parse-contract-time (%mget deliv :effective_at)))
+           (dl-str (%trim-ws (%mget deliv :deadline)))
+           (dl-ut  (and (plusp (length dl-str)) (parse-contract-time dl-str))))
+      ;; Wait for effective_at if scheduled in the future
+      (%wait-until-effective eff-ut :verbose verbose)
+      (let* ((now-ut (get-universal-time))
+             (dl-rem (and dl-ut (- dl-ut now-ut)))
+             (eff-max-steps  (or max-steps (%mget sla :max_steps)))
+             (raw-max-wall   (or max-wall-sec (%mget sla :max_wall_sec)))
+             (eff-max-wall   (if dl-rem (min raw-max-wall (max 0 dl-rem)) raw-max-wall))
+             (eff-max-tokens (or max-tokens-total (%mget sla :max_tokens)))
+             (eff-cmd-tmo    (or timeout-sec (%mget sla :cmd_timeout_sec)))
+             (eff-scope      (%mget sla :write_scope))
+             (start-rt       (get-internal-real-time))
+             (tokens-used    0)
+             (steps-done     0)
+             (root (%ws-root workspace))
+             (tools (coder-tools root :readonly nil :confirm confirm :kb kb :skill skill
+                                 :write-scope eff-scope :default-timeout eff-cmd-tmo))
+             (name-strs (mapcar (lambda (tt) (symbol-name (tool-name tt))) tools))
+             (sys (%coder-system-prompt tools))
+             (existing (%walk-workspace-files root root 100))
+             (has-any-deliv (some (lambda (rel)
+                                    (multiple-value-bind (full err) (%ws-resolve root rel)
+                                      (and (null err) (probe-file full))))
+                                  (%mget c :deliverables)))
+             (precheck-passed nil)
+             (precheck-report nil)
+             (first-deliv (or (first (%mget c :deliverables)) "main.py"))
+             (init-prompt nil)
+             (history nil)
+             (next-prompt nil)
+             (consecutive-errors 0)
+             (consecutive-model-errors 0))
+        (labels ((elapsed-sec ()
+                   (float (/ (- (get-internal-real-time) start-rt)
+                             internal-time-units-per-second)))
+                 (finish (status summary verify-report)
+                   (let* ((ledger (%make-ledger status steps-done eff-max-steps
+                                                tokens-used eff-max-tokens
+                                                (elapsed-sec) eff-max-wall))
+                          (full-report (format nil "~@[~A~%~]~A" verify-report (format-ledger ledger))))
+                     (when notify
+                       (deliver-contract-report c root status summary full-report ledger :verbose verbose))
+                     (values status summary full-report steps-done ledger))))
+          ;; If contract deadline already passed before starting, settle immediately
+          (when (and dl-rem (<= dl-rem 0))
+            (when verbose
+              (format t "~&[SLA breach] contract deadline ~A already passed~%" dl-str))
+            (multiple-value-bind (passed report) (verify-contract c root :timeout-sec eff-cmd-tmo)
+              (return-from execute-contract
+                (if passed
+                    (finish :ok "completed (verified at deadline)" report)
+                    (finish :time-exceeded nil report)))))
+          ;; Resume pre-check: if deliverables already exist, verify once BEFORE burning LLM turns
+          (when has-any-deliv
+            (multiple-value-setq (precheck-passed precheck-report)
+              (verify-contract c root :timeout-sec eff-cmd-tmo))
+            (when precheck-passed
               (when verbose
-                (format t "~&[step ~D] model returned empty/timed out (~D/2)~%"
-                        (1+ step) consecutive-model-errors))
-              (when (>= consecutive-model-errors 2)
-                (return-from execute-contract
-                  (values :model-error nil
-                          "model returned empty or timed out twice consecutively (check local server / max-tokens)"
-                          (1+ step))))
-              (setf next-prompt "Model call returned empty/timed out. Please emit a concise S-expression tool call."))
-            (progn
-              (setf consecutive-model-errors 0)
-              (multiple-value-bind (forms blocks perr truncated unnamed)
-                  (%parse-coder-turn raw :read-package (find-package :ailisp) :allowed-names name-strs)
-                (cond
-                  ((or perr (null forms))
-                   (incf consecutive-errors)
-                   (when verbose
-                     (format t "~&[step ~D] parse error: ~A~@[ (truncated blocks: ~{~A~^, ~})~]~%"
-                             (1+ step) (or perr "no S-expr found") truncated)
-                     (let ((prev (subseq raw 0 (min 220 (length raw)))))
-                       (format t "  preview: ~S~%" prev)))
-                   ;; With :CLEAN-HISTORY compat on, keep malformed/truncated turns out of history.
-                   (unless (%compat-p :clean-history)
-                     (setf history (append history (list (cons :user next-prompt)
-                                                         (cons :assistant raw)))))
-                   (setf next-prompt
-                         (let ((hint (if truncated
-                                         (format nil "[Previous attempt hit max_tokens inside ```block:~A. Put `(write_file ...)` on line 1 and write one concise file (<200 lines) with its closing ``` fence.]"
-                                                 (first truncated))
-                                         (format nil "[Previous attempt could not be parsed (~A). Put an S-expression like `(write_file ~S :block \"b1\")` on line 1, followed by ```block:b1 ... ```.]"
-                                                 (or perr "no S-expression tool call found") first-deliv))))
-                           (if (%compat-p :clean-history)
-                               (format nil "~A~%~%~A" next-prompt hint)
-                               hint))))
-                  (t
-                   (setf history (append history (list (cons :user next-prompt)
-                                                       (cons :assistant raw))))
-                   (multiple-value-bind (done-p summary obs)
-                       (%eval-coder-forms forms blocks tools truncated unnamed)
-                     (let ((had-tool-err (some (lambda (pair)
-                                                 (let ((v (cdr pair)))
-                                                   (and (stringp v)
-                                                        (or (%string-prefix-p "error:" v)
-                                                            (%string-prefix-p "deny:" v)
-                                                            (%string-prefix-p "abort:" v)))))
-                                               obs)))
-                       (if had-tool-err
-                           (incf consecutive-errors)
-                           (setf consecutive-errors 0)))
-                     (when verbose
-                       (format t "~&[step ~D] ~D action~:p~@[ + (done)~]~%"
-                               (1+ step) (length obs) done-p)
-                       (dolist (pair obs)
-                         (let* ((v (cdr pair))
-                                (first-line (subseq v 0 (or (position #\Newline v) (min 120 (length v))))))
-                           (format t "  ~A => ~A~%" (car pair) first-line))))
-                     (cond
-                       (done-p
-                        (multiple-value-bind (passed report)
-                            (verify-contract contract root :timeout-sec timeout-sec)
-                          (when verbose
-                            (format t "~&[verify] ~A~%~A" (if passed "ALL PASSED" "FAILED") report))
-                          (if passed
-                              (return-from execute-contract (values :ok summary report (1+ step)))
-                              (progn
-                                (incf consecutive-errors)
-                                (setf next-prompt
-                                      (format nil "~@[Tool results:~%~{~A => ~A~%~}~%~]CONTRACT VERIFICATION FAILED -- `(done ...)` rejected:~%~A~%Fix every failing deliverable or acceptance test, re-run verification, and call `(done ...)` again."
-                                              (and obs (loop for (k . v) in obs append (list k v)))
-                                              report))))))
-                       (t
-                        (setf next-prompt
-                              (if obs
-                                  (format nil "Tool results:~%~{~A =>~%~A~%~%~}Continue executing the contract. Call `(done \"summary\")` once all deliverables and acceptance commands pass."
-                                          (loop for (k . v) in obs append (list k v)))
-                                  "No tools were executed. Invoke workspace tools to implement and verify the contract."))))))))))))
-    ;; Final check in case deliverables & tests were already green when max-steps elapsed
-    (multiple-value-bind (passed report)
-        (verify-contract contract root :timeout-sec timeout-sec)
-      (if passed
-          (values :ok "completed (verified at step limit)" report max-steps)
-          (values :max-steps-exhausted nil report max-steps)))))
+                (format t "~&[precheck] All deliverables and acceptance commands ALREADY PASS!~%"))
+              (return-from execute-contract
+                (finish :ok "already satisfied (verified on resume pre-check)" precheck-report))))
+          (setf init-prompt
+                (format nil "Execute the following signed Delivery Contract inside the workspace:~%~%~A~%~%Existing workspace files:~%~A~%~@[CURRENT VERIFICATION STATUS (resuming existing workspace -- fix ONLY the failing items below):~%~A~%~]Start by ~A.~@[~%Begin line 1 directly with `(` -- for example:~%(write_file ~S :block \"b1\")~%```block:b1~%...~%```~]"
+                        (format-contract c)
+                        (if existing
+                            (format nil "~{  - ~A~%~}" existing)
+                            "  (empty workspace)")
+                        precheck-report
+                        (if precheck-report
+                            "inspecting and fixing the failing test/deliverable reported above"
+                            "creating the deliverables and running the acceptance tests")
+                        (and (%compat-p :prompt-hints) (not precheck-report) first-deliv)))
+          (setf next-prompt init-prompt)
+          (when verbose
+            (format t "~&=== 阶段 2：合同履约执行 (Contract Execution) ===~%工作目录: ~A~%交付目标: ~{~A~^, ~}~%履约上限: steps=~D | wall=~Ds | tokens=~D | write_scope=(~{~A~^, ~})~%~%"
+                    root (%mget c :deliverables) eff-max-steps eff-max-wall eff-max-tokens eff-scope))
+          (dotimes (step eff-max-steps)
+            ;; Enforce wall-clock and token-budget SLA terms before starting a new turn
+            (when (plusp step)
+              (cond
+                ((>= (elapsed-sec) eff-max-wall)
+                 (when verbose
+                   (format t "~&[SLA breach] wall time ~,1Fs >= ~Ds~%" (elapsed-sec) eff-max-wall))
+                 (multiple-value-bind (passed report) (verify-contract c root :timeout-sec eff-cmd-tmo)
+                   (return-from execute-contract
+                     (if passed
+                         (finish :ok "completed (verified at wall-time limit)" report)
+                         (finish :time-exceeded nil report)))))
+                ((>= tokens-used eff-max-tokens)
+                 (when verbose
+                   (format t "~&[SLA breach] token budget ~D >= ~D~%" tokens-used eff-max-tokens))
+                 (multiple-value-bind (passed report) (verify-contract c root :timeout-sec eff-cmd-tmo)
+                   (return-from execute-contract
+                     (if passed
+                         (finish :ok "completed (verified at token budget)" report)
+                         (finish :budget-exceeded nil report)))))))
+            (incf steps-done)
+            (let* ((temp (if (and (%compat-p :temp-escalate) (plusp consecutive-errors))
+                             (min 0.4 (* consecutive-errors 0.2))
+                             0))
+                   (rpen (when (%compat-p :temp-escalate)
+                           (if (plusp consecutive-errors) 1.1 1.05)))
+                   (stop-seqs (list ";;; END"
+                                    (format nil "~%Tool results:")
+                                    (format nil "~%Observation:")))
+                   (call-params (if rpen
+                                    (list :temp temp :max-tokens max-tokens
+                                          :repeat-penalty rpen :stop stop-seqs)
+                                    (list :temp temp :max-tokens max-tokens
+                                          :stop stop-seqs)))
+                   (raw nil)
+                   (usage nil))
+              (handler-case
+                  (multiple-value-setq (raw usage)
+                    (llm next-prompt :model model :history history :system sys
+                         :params call-params))
+                (error (e)
+                  (when verbose (format t "~&[step ~D] model error: ~A~%" (1+ step) e))
+                  (setf raw nil usage nil)))
+              ;; Account real completion tokens when reported by model, else deterministic char/4 estimate
+              (when (and (stringp raw) (plusp (length raw)))
+                (incf tokens-used (if (and (integerp usage) (plusp usage))
+                                      usage
+                                      (max 1 (ceiling (length raw) 4)))))
+              (if (or (null raw) (string= (%trim-ws raw) ""))
+                  (progn
+                    (incf consecutive-errors)
+                    (incf consecutive-model-errors)
+                    (when verbose
+                      (format t "~&[step ~D] model returned empty/timed out (~D/2)~%"
+                              (1+ step) consecutive-model-errors))
+                    (when (>= consecutive-model-errors 2)
+                      (return-from execute-contract
+                        (finish :model-error nil
+                                "model returned empty or timed out twice consecutively (check local server / max-tokens)")))
+                    (setf next-prompt "Model call returned empty/timed out. Please emit a concise S-expression tool call."))
+                  (progn
+                    (setf consecutive-model-errors 0)
+                    (multiple-value-bind (forms blocks perr truncated unnamed)
+                        (%parse-coder-turn raw :read-package (find-package :ailisp) :allowed-names name-strs)
+                      (cond
+                        ((or perr (null forms))
+                         (incf consecutive-errors)
+                         (when verbose
+                           (format t "~&[step ~D] parse error: ~A~@[ (truncated blocks: ~{~A~^, ~})~]~%"
+                                   (1+ step) (or perr "no S-expr found") truncated)
+                           (let ((prev (subseq raw 0 (min 220 (length raw)))))
+                             (format t "  preview: ~S~%" prev)))
+                         (unless (%compat-p :clean-history)
+                           (setf history (append history (list (cons :user next-prompt)
+                                                               (cons :assistant raw)))))
+                         (setf next-prompt
+                               (let ((hint (if truncated
+                                               (format nil "[Previous attempt hit max_tokens inside ```block:~A. Put `(write_file ...)` on line 1 and write one concise file (<200 lines) with its closing ``` fence.]"
+                                                       (first truncated))
+                                               (format nil "[Previous attempt could not be parsed (~A). Put an S-expression like `(write_file ~S :block \"b1\")` on line 1, followed by ```block:b1 ... ```.]"
+                                                       (or perr "no S-expression tool call found") first-deliv))))
+                                 (if (%compat-p :clean-history)
+                                     (format nil "~A~%~%~A" next-prompt hint)
+                                     hint))))
+                        (t
+                         ;; Re-attach the ;;; END turn boundary stripped by server-side :stop so
+                         ;; multi-turn history preserves the exact positive stopping pattern.
+                         (let* ((trimmed (%trim-ws raw))
+                                (hist-asst (if (search ";;; END" trimmed)
+                                               trimmed
+                                               (format nil "~A~%;;; END" trimmed))))
+                           (setf history (append history (list (cons :user next-prompt)
+                                                               (cons :assistant hist-asst)))))
+                         (multiple-value-bind (done-p summary obs)
+                             (%eval-coder-forms forms blocks tools truncated unnamed)
+                           (let ((had-tool-err (some (lambda (pair)
+                                                       (let ((v (cdr pair)))
+                                                         (and (stringp v)
+                                                              (or (%string-prefix-p "error:" v)
+                                                                  (%string-prefix-p "deny:" v)
+                                                                  (%string-prefix-p "abort:" v)))))
+                                                     obs)))
+                             (if had-tool-err
+                                 (incf consecutive-errors)
+                                 (setf consecutive-errors 0)))
+                           (when verbose
+                             (format t "~&[step ~D] ~D action~:p~:[~; + (done)~]  (tokens=~D/~D, ~,1Fs/~Ds)~%"
+                                     (1+ step) (length obs) done-p
+                                     tokens-used eff-max-tokens (elapsed-sec) eff-max-wall)
+                             (dolist (pair obs)
+                               (let* ((v (cdr pair))
+                                      (first-line (subseq v 0 (or (position #\Newline v) (min 120 (length v))))))
+                                 (format t "  ~A => ~A~%" (car pair) first-line))))
+                           (cond
+                             (done-p
+                              (multiple-value-bind (passed report)
+                                  (verify-contract c root :timeout-sec eff-cmd-tmo)
+                                (when verbose
+                                  (format t "~&[verify] ~A~%~A" (if passed "ALL PASSED" "FAILED") report))
+                                (if passed
+                                    (return-from execute-contract (finish :ok summary report))
+                                    (progn
+                                      (incf consecutive-errors)
+                                      (setf next-prompt
+                                            (format nil "~@[Tool results:~%~{~A => ~A~%~}~%~]CONTRACT VERIFICATION FAILED -- `(done ...)` rejected:~%~A~%Fix every failing deliverable or acceptance test, re-run verification, and call `(done ...)` again."
+                                                    (and obs (loop for (k . v) in obs append (list k v)))
+                                                    report))))))
+                             (t
+                              (setf next-prompt
+                                    (if obs
+                                        (format nil "Tool results:~%~{~A =>~%~A~%~%~}Continue executing the contract. Call `(done \"summary\")` once all deliverables and acceptance commands pass."
+                                                (loop for (k . v) in obs append (list k v)))
+                                        "No tools were executed. Invoke workspace tools to implement and verify the contract."))))))))))))
+          ;; Final check in case deliverables & tests were already green when max-steps elapsed
+          (multiple-value-bind (passed report)
+              (verify-contract c root :timeout-sec eff-cmd-tmo)
+            (if passed
+                (finish :ok "completed (verified at step limit)" report)
+                (finish :max-steps-exhausted nil report))))))))
 
 ;;; ---- Unified Two-Phase Entrypoint ----------------------------------------------------
 
 (defun code-agent (&key (workspace ".") request contract-file (model *model*)
-                        (max-steps 20) (timeout-sec 60) confirm (verbose t))
+                        max-steps timeout-sec max-wall-sec max-tokens-total
+                        effective-at deadline email background exec-now
+                        confirm (verbose t))
   "Run the two-phase EDA Coding Agent on WORKSPACE:
    - If CONTRACT-FILE is given, load it and go straight to Phase 2 (execute-contract).
-   - Otherwise run Phase 1 (negotiate-contract); once signed, automatically run Phase 2."
+   - Otherwise run Phase 1 (negotiate-contract); once signed, automatically run Phase 2.
+   - If BACKGROUND is true or EFFECTIVE-AT is in the future (and EXEC-NOW is NIL), launches a
+     detached background runner (writing `<ws>/.ailisp-run.log`) and returns :SCHEDULED immediately."
   (let ((contract (if contract-file
                       (load-contract contract-file)
                       (multiple-value-bind (c status)
                           (negotiate-contract workspace :initial-request request
                                               :model model :verbose verbose)
                         (unless (eq status :signed)
-                          (return-from code-agent (values :cancelled nil nil 0)))
+                          (return-from code-agent (values :cancelled nil nil 0 nil)))
                         c))))
-    (execute-contract contract workspace :model model :max-steps max-steps
-                      :timeout-sec timeout-sec :confirm confirm :verbose verbose)))
+    ;; Apply CLI/caller overrides onto the signed contract so background runners inherit them
+    (when max-steps        (setf contract (%update-contract-field contract :sla :max_steps max-steps)))
+    (when max-wall-sec     (setf contract (%update-contract-field contract :sla :max_wall_sec max-wall-sec)))
+    (when max-tokens-total (setf contract (%update-contract-field contract :sla :max_tokens max-tokens-total)))
+    (when timeout-sec      (setf contract (%update-contract-field contract :sla :cmd_timeout_sec timeout-sec)))
+    (when (and effective-at (plusp (length effective-at)))
+      (setf contract (%update-contract-field contract :delivery :effective_at effective-at)))
+    (when (and deadline (plusp (length deadline)))
+      (setf contract (%update-contract-field contract :delivery :deadline deadline)))
+    (when (and email (plusp (length email)))
+      (setf contract (%update-contract-field contract :delivery :email email)))
+    (when background
+      (setf contract (%update-contract-field contract :delivery :background t)))
+    (multiple-value-bind (ok reason field) (validate-contract contract)
+      (unless ok
+        (error "invalid contract after overrides: ~A (~A)" reason field)))
+    (let* ((deliv (%mget contract :delivery))
+           (eff-ut (parse-contract-time (%mget deliv :effective_at)))
+           (run-bg (and (not exec-now)
+                        (or (%mget deliv :background)
+                            (> eff-ut (+ (get-universal-time) 2))))))
+      (if run-bg
+          (multiple-value-bind (pid logpath cpath)
+              (spawn-background-contract contract workspace :strict (null *coder-compat*))
+            (when verbose
+              (format t "~&=== 合同已排期并在后台启动 ===~%")
+              (format t "  PID:          ~A~%" pid)
+              (format t "  生效时间:     ~A (~A)~%" (%mget deliv :effective_at) (format-universal-time eff-ut))
+              (when (plusp (length (%trim-ws (%mget deliv :deadline))))
+                (format t "  截止时间:     ~A~%" (%mget deliv :deadline)))
+              (when (plusp (length (%trim-ws (%mget deliv :email))))
+                (format t "  完成后发信至: ~A~%" (%mget deliv :email)))
+              (format t "  合同路径:     ~A~%" cpath)
+              (format t "  实时日志:     tail -f ~A~%" logpath))
+            (values :scheduled
+                    (format nil "scheduled in background (pid ~A, effective ~A)" pid (format-universal-time eff-ut))
+                    (format nil "log: ~A" logpath)
+                    0 nil))
+          (execute-contract contract workspace :model model :confirm confirm :verbose verbose)))))

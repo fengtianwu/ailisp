@@ -550,10 +550,11 @@
        (unwind-protect
             (progn
               (ailisp:save-contract orig path)
-              (let ((loaded (ailisp:load-contract path)))
-                (if (equal loaded orig)
+              (let ((loaded (ailisp:load-contract path))
+                    (want (ailisp:normalize-contract orig)))
+                (if (equal loaded want)
                     (values t nil)
-                    (values nil (format nil "roundtrip mismatch: ~S != ~S" loaded orig)))))
+                    (values nil (format nil "roundtrip mismatch: ~S != ~S" loaded want)))))
          (%cleanup-temp-ws dir))))
     (:draft
      (let* ((dir (%make-temp-ws "draft"))
@@ -783,7 +784,297 @@ print(1)
                     (values nil (format nil "strict mode should ignore python:b1, got ~S" b2)))
                    ((not (string= s3 "anb"))
                     (values nil (format nil "strict mode should use standard CL readtable, got ~S" s3)))
-                   (t (values t nil))))))))))
+                   (t (values t nil))))))))
+    (:sla-write-scope
+     (let* ((dir (%make-temp-ws "scope"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil
+                                       :write-scope '("allowed.py" "src/")))
+            (wf (find "WRITE_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                         :test #'string-equal)))
+       (unwind-protect
+            (let ((r1 (funcall (ailisp:tool-fn wf) "allowed.py" "ok = 1"))
+                  (r2 (funcall (ailisp:tool-fn wf) "src/mod.py" "ok = 2"))
+                  (r3 (funcall (ailisp:tool-fn wf) "other.py" "nope")))
+              (cond ((not (search "ok:" r1)) (values nil (format nil "allowed.py blocked: ~S" r1)))
+                    ((not (search "ok:" r2)) (values nil (format nil "src/mod.py blocked: ~S" r2)))
+                    ((not (search "denied by contract write_scope" r3))
+                     (values nil (format nil "other.py should be denied, got ~S" r3)))
+                    ((probe-file (concatenate 'string dir "other.py"))
+                     (values nil "out-of-scope file was created"))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:sla-budget
+     (let* ((dir (%make-temp-ws "bgt"))
+            (contract (list 'ailisp:%map
+                            :title "Budget Test" :goal "Test token cap" :language "python"
+                            :inputs '("none") :outputs '("file")
+                            :deliverables '("a.py") :acceptance '("test -s a.py")
+                            :constraints '("none")
+                            :sla (list 'ailisp:%map :max_steps 5 :max_wall_sec 60
+                                                    :max_tokens 10 :cmd_timeout_sec 10
+                                                    :write_scope '("*"))))
+            ;; Turn 1 emits ~60 chars (~15 tokens) >= max_tokens 10, so Turn 2 breaches budget!
+            (m (ailisp:make-mock-model
+                :responses (list "(list_files) ; padding comment to consume more than 10 tokens easily"
+                                 "(write_file \"a.py\" \"x=1\")"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps ledger)
+                (ailisp:execute-contract contract dir :model m :kb nil :verbose nil)
+              (declare (ignore summary))
+              (cond ((not (eq status :budget-exceeded))
+                     (values nil (format nil "expected :budget-exceeded got ~S (~A)" status report)))
+                    ((not (= steps 1))
+                     (values nil (format nil "expected 1 step before breach, got ~D" steps)))
+                    ((not (and ledger (search "CONTRACT LEDGER" report)))
+                     (values nil "missing settlement ledger in report"))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:sla-wall-time
+     (let* ((dir (%make-temp-ws "wall"))
+            (contract (list 'ailisp:%map
+                            :title "Wall Test" :goal "Test wall time cap" :language "python"
+                            :inputs '("none") :outputs '("file")
+                            :deliverables '("a.py") :acceptance '("test -s a.py")
+                            :constraints '("none")
+                            :sla (list 'ailisp:%map :max_steps 5 :max_wall_sec 1
+                                                    :max_tokens 10000 :cmd_timeout_sec 10
+                                                    :write_scope '("*"))))
+            (m (ailisp:make-mock-model
+                :responses (list "(run_shell \"sleep 1.2\")"
+                                 "(write_file \"a.py\" \"x=1\")"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps ledger)
+                (ailisp:execute-contract contract dir :model m :kb nil :verbose nil)
+              (declare (ignore summary))
+              (cond ((not (eq status :time-exceeded))
+                     (values nil (format nil "expected :time-exceeded got ~S (~A)" status report)))
+                    ((not (= steps 1))
+                     (values nil (format nil "expected 1 step before wall breach, got ~D" steps)))
+                    ((not (and ledger (search "CONTRACT LEDGER" report)))
+                     (values nil "missing settlement ledger in report"))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:bad-acceptance-path
+     (let ((bad (list 'ailisp:%map
+                      :title "Fake CD" :goal "G" :language "python"
+                      :inputs '("in") :outputs '("out")
+                      :deliverables '("a.py")
+                      :acceptance '("cd /no-such-fake-workspace-xyz && python3 a.py")
+                      :constraints '("none")))
+           (good (list 'ailisp:%map
+                       :title "Good" :goal "G" :language "python"
+                       :inputs '("in") :outputs '("out")
+                       :deliverables '("a.py")
+                       :acceptance '("python3 a.py")
+                       :constraints '("none"))))
+       (multiple-value-bind (ok1 r1) (ailisp:validate-contract bad)
+         (multiple-value-bind (ok2 r2) (ailisp:validate-contract good)
+           (cond (ok1 (values nil "expected fake cd /... to be rejected"))
+                 ((not (eq r1 :bad-acceptance-path))
+                  (values nil (format nil "expected :bad-acceptance-path got ~S" r1)))
+                 ((not ok2) (values nil (format nil "good contract rejected: ~S" r2)))
+                 (t (values t nil)))))))
+    (:parse-time
+     (let ((base (encode-universal-time 0 0 12 29 12 2026)))
+       (multiple-value-bind (t-now e1) (ailisp:parse-contract-time "now" base)
+         (multiple-value-bind (t-rel e2) (ailisp:parse-contract-time "+30m" base)
+           (multiple-value-bind (t-hm e3) (ailisp:parse-contract-time "23:15" base)
+             (multiple-value-bind (t-full e4) (ailisp:parse-contract-time "2026-12-30 08:30" base)
+               (multiple-value-bind (t-bad e5) (ailisp:parse-contract-time "someday" base)
+                 (cond ((or e1 (not (= t-now base))) (values nil "now parse failed"))
+                       ((or e2 (not (= t-rel (+ base 1800)))) (values nil "+30m parse failed"))
+                       ((or e3 (<= t-hm base)) (values nil "HH:MM parse failed"))
+                       ((or e4 (<= t-full base)) (values nil "YYYY-MM-DD HH:MM parse failed"))
+                       ((or t-bad (null e5)) (values nil "bad time should return error"))
+                       (t (values t nil))))))))))
+    (:delivery-notify
+     (let* ((dir (%make-temp-ws "mail"))
+            (sent nil)
+            (ailisp:*contract-mailer* (lambda (to subj body)
+                                        (setf sent (list to subj body))
+                                        (values t "mock-sent")))
+            (contract (list 'ailisp:%map
+                            :title "Notify Task" :goal "Write ok.py" :language "python"
+                            :inputs '("none") :outputs '("file")
+                            :deliverables '("ok.py") :acceptance '("test -s ok.py")
+                            :constraints '("none")
+                            :delivery (list 'ailisp:%map
+                                            :effective_at "now" :deadline ""
+                                            :background nil :email "user@example.com"
+                                            :notify_cmd "")))
+            (m (ailisp:make-mock-model
+                :responses (list "(progn (write_file \"ok.py\" \"x = 1\") (done \"all set\"))"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps)
+                (ailisp:execute-contract contract dir :model m :kb nil :verbose nil)
+              (declare (ignore summary report steps))
+              (let ((rfile (concatenate 'string dir ".ailisp-delivery-report.txt")))
+                (cond ((not (eq status :ok)) (values nil (format nil "expected :ok got ~S" status)))
+                      ((not (probe-file rfile)) (values nil "delivery report file missing"))
+                      ((null sent) (values nil "mailer was not invoked"))
+                      ((not (string= (first sent) "user@example.com"))
+                       (values nil (format nil "wrong email recipient ~S" (first sent))))
+                      ((not (search "OK" (second sent)))
+                       (values nil (format nil "subject missing OK: ~S" (second sent))))
+                      ((not (search "CONTRACT LEDGER" (third sent)))
+                       (values nil "email body missing ledger"))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:past-deadline
+     (let* ((dir (%make-temp-ws "dl"))
+            (sent nil)
+            (ailisp:*contract-mailer* (lambda (to subj body)
+                                        (setf sent (list to subj body))
+                                        (values t "mock-sent")))
+            (contract (list 'ailisp:%map
+                            :title "Expired Task" :goal "G" :language "python"
+                            :inputs '("none") :outputs '("file")
+                            :deliverables '("a.py") :acceptance '("test -s a.py")
+                            :constraints '("none")
+                            :delivery (list 'ailisp:%map
+                                            :effective_at "now" :deadline "2020-01-01 00:00"
+                                            :background nil :email "ops@example.com"
+                                            :notify_cmd "")))
+            (m (ailisp:make-mock-model :responses (list "(write_file \"a.py\" \"x=1\")"))))
+       (unwind-protect
+            (multiple-value-bind (status summary report steps)
+                (ailisp:execute-contract contract dir :model m :kb nil :verbose nil)
+              (declare (ignore summary report))
+              (cond ((not (eq status :time-exceeded))
+                     (values nil (format nil "expected :time-exceeded got ~S" status)))
+                    ((not (= steps 0))
+                     (values nil (format nil "expected 0 steps for expired deadline, got ~D" steps)))
+                    ((not (and sent (search "TIME-EXCEEDED" (second sent))))
+                     (values nil (format nil "expected breach email, got ~S" sent)))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:resume-precheck
+     (let* ((dir (%make-temp-ws "pre"))
+            (contract (list 'ailisp:%map
+                            :title "Precheck" :goal "G" :language "python"
+                            :inputs '("none") :outputs '("file")
+                            :deliverables '("ok.py") :acceptance '("python3 ok.py")
+                            :constraints '("none")))
+            (m (ailisp:make-mock-model :responses '())))
+       (unwind-protect
+            (progn
+              (with-open-file (out (concatenate 'string dir "ok.py")
+                                   :direction :output :if-exists :supersede)
+                (format out "print('ready')~%"))
+              (multiple-value-bind (status summary report steps)
+                  (ailisp:execute-contract contract dir :model m :kb nil :notify nil :verbose nil)
+                (declare (ignore summary report))
+                (cond ((not (eq status :ok))
+                       (values nil (format nil "expected :ok got ~S" status)))
+                      ((not (and (= steps 0) (= (ailisp:mock-model-calls m) 0)))
+                       (values nil (format nil "expected 0 steps & 0 LLM calls, got steps=~D calls=~D"
+                                           steps (ailisp:mock-model-calls m))))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:read-file-kwargs
+     (let* ((dir (%make-temp-ws "rfkw"))
+            (tools (ailisp:coder-tools dir :readonly t :kb nil :skill nil))
+            (rf (find "READ_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                        :test #'string-equal)))
+       (unwind-protect
+            (progn
+              (with-open-file (out (concatenate 'string dir "lines.txt")
+                                   :direction :output :if-exists :supersede)
+                (dotimes (i 10) (format out "L~D~%" (1+ i))))
+              (let ((r1 (funcall (ailisp:tool-fn rf) "lines.txt" 3 4))
+                    (r2 (funcall (ailisp:tool-fn rf) "lines.txt" :start-line 3 :end-line 4)))
+                (cond ((not (and (search "3: L3" r1) (search "4: L4" r1)))
+                       (values nil (format nil "positional read_file failed: ~S" r1)))
+                      ((not (string= r1 r2))
+                       (values nil (format nil "keyword read_file mismatch: ~S != ~S" r2 r1)))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:edit-literal-block
+     (let* ((dir (%make-temp-ws "elb"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (ef (find "EDIT_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                        :test #'string-equal)))
+       (unwind-protect
+            (progn
+              (with-open-file (out (concatenate 'string dir "w.py")
+                                   :direction :output :if-exists :supersede)
+                (format out "def init(self):~%    pass~%"))
+              (let ((res (funcall (ailisp:tool-fn ef) "w.py"
+                                  :old-block "def init(self):"
+                                  :new-block "def init(self, parser=None):")))
+                (cond ((not (search "ok: edited" res))
+                       (values nil (format nil "expected ok edit, got ~S" res)))
+                      ((not (search "parser=None" (ailisp::%read-entire-file (concatenate 'string dir "w.py"))))
+                       (values nil "edit did not update file"))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:prose-parens
+     (multiple-value-bind (forms blocks err)
+         (ailisp::%parse-coder-turn "Let me think (M1 drain equals M2 source) and (model must match)."
+                                    :read-package (find-package :ailisp)
+                                    :allowed-names '("READ_FILE" "EDIT_FILE" "WRITE_FILE" "RUN_SHELL"))
+       (declare (ignore blocks))
+       (if (and (null forms) err)
+           (values t nil)
+           (values nil (format nil "prose parens should fail parse, got forms=~S err=~S" forms err)))))
+    (:turn-boundary
+     (let* ((dir (%make-temp-ws "tb"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (sys (ailisp::%coder-system-prompt tools)))
+       (unwind-protect
+            (multiple-value-bind (forms blocks err)
+                (ailisp::%parse-coder-turn
+                 (format nil "(read_file \"tests/test_adder.py\" 1 80)~%;;; END~%")
+                 :read-package (find-package :ailisp)
+                 :allowed-names '("READ_FILE"))
+              (declare (ignore blocks))
+              (cond ((or err (/= (length forms) 1))
+                     (values nil (format nil "failed to parse ;;; END turn: forms=~S err=~S" forms err)))
+                    ((not (and (search ";;; END" sys) (search "(read_file" sys)))
+                     (values nil "system prompt missing ;;; END or read_file positive example"))
+                    (t (values t nil))))
+         (%cleanup-temp-ws dir))))
+    (:edit-rtrim
+     (let* ((dir (%make-temp-ws "ertrim"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (ef (find "EDIT_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                        :test #'string-equal)))
+       (unwind-protect
+            (progn
+              ;; File contains 8 trailing spaces on blank line (common in generated Python)
+              (with-open-file (out (concatenate 'string dir "t.py")
+                                   :direction :output :if-exists :supersede)
+                (format out "def f():~%    a = 1~%        ~%    return a~%"))
+              (let ((res (funcall (ailisp:tool-fn ef) "t.py"
+                                  (format nil "    a = 1~%~%    return a")
+                                  (format nil "    a = 2~%~%    return a"))))
+                (cond ((not (search "ok: edited" res))
+                       (values nil (format nil "expected rtrim edit ok, got ~S" res)))
+                      ((not (search "a = 2" (ailisp::%read-entire-file (concatenate 'string dir "t.py"))))
+                       (values nil "file not updated by rtrim edit"))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))
+    (:edit-line-range
+     (let* ((dir (%make-temp-ws "elr"))
+            (tools (ailisp:coder-tools dir :readonly nil :kb nil :skill nil))
+            (ef (find "EDIT_FILE" tools :key (lambda (tt) (symbol-name (ailisp:tool-name tt)))
+                                        :test #'string-equal)))
+       (unwind-protect
+            (progn
+              (with-open-file (out (concatenate 'string dir "dup.py")
+                                   :direction :output :if-exists :supersede)
+                (format out "x = 1~%y = 2~%x = 1~%z = 3~%"))
+              (let* ((r-dup (funcall (ailisp:tool-fn ef) "dup.py" "x = 1" "x = 9"))
+                     (r-rng (funcall (ailisp:tool-fn ef) "dup.py" :start-line 3 :end-line 3 :new "x = 9"))
+                     (body  (ailisp::%read-entire-file (concatenate 'string dir "dup.py"))))
+                (cond ((not (and (search "matched 2 times" r-dup) (search "lines 1, 3" r-dup)))
+                       (values nil (format nil "expected line numbers on multi-match, got ~S" r-dup)))
+                      ((not (search "replaced lines 3..3" r-rng))
+                       (values nil (format nil "expected line-range ok, got ~S" r-rng)))
+                      ((not (string= body (format nil "x = 1~%y = 2~%x = 9~%z = 3~%")))
+                       (values nil (format nil "unexpected file body: ~S" body)))
+                      (t (values t nil)))))
+         (%cleanup-temp-ws dir))))))
 
 (defun run-case (testset-name c)
   (cond ((string-equal testset-name "GRADE")           (run-grade-case c))
