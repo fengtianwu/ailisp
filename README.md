@@ -45,6 +45,7 @@
 | 递归分治 | **递归**（深度有界） | `solve`（`src/patterns.lisp`） |
 | 领域代码自愈 agent | 合成 → lint → 沙箱执行 → 多轮自愈 | `write-skill`（`src/skill-agent.lisp`） |
 | 搜索图（Best-First / MCTS） | 轨迹提升为可瞬移搜索树 + 验证器/评委打分 | `tree-search` / `mcts` / `search-skill` / `search-build` / `search-answer`（`src/search.lisp`） |
+| 合同驱动 EDA 编程 agent | 两阶段：协商签合同（只读探索）→ 沙箱履约（SLA/行号编辑/验收门禁/邮件回执） | `code-agent` / `negotiate-contract` / `execute-contract`（`src/coder.lisp`） |
 
 > **关键：多 agent / 层级 / 递归分治不需要任何框架**——“子 agent”就是个 `llm` 函数，“多 agent”就是 `llm` 函数互相调，递归刹车就是 `safe-eval` 的预算/深度。AI 框架里约 80% 是在补语言的课（组合/闭包/eval）；ailisp 让这部分免费蒸发，工程集中在 4 根硬柱子上。
 
@@ -85,11 +86,11 @@ react / rag / plan-execute / build-agent / write-skill / search   ← agentic �
 
 ## 现状
 
-- **`make test` 212/212**（18 个测试集，纯 SBCL，无网络，确定性）；**`make ci`** = `test` + `replay`（3 条录制 live agent 流离线复现，全程无网络）；`ailisp.asd` 涵盖全部 23 个 `src/` 模块，全量编译 **0 警告**。
+- **`make test` 246/246**（19 个测试集，纯 SBCL，无网络，确定性）；**`make ci`** = `test` + `replay`（3 条录制 live agent 流离线复现，全程无网络）；`ailisp.asd` 涵盖全部 24 个 `src/` 模块，全量编译 **0 警告**。
 - 实现：
-  - `src/`：`package` / `reader` / `schema` / `model` / `skills` / `ai` / `safe-eval` / `agent` / `repel` / `rag` / `build` / `patterns` / `wolfram` / `sql` / `intent` / `fallback` / `parallel` / `nl` / `replay` / `mcp` / `skill` / `skill-agent` / `search`
+  - `src/`：`package` / `reader` / `schema` / `model` / `skills` / `ai` / `safe-eval` / `agent` / `repel` / `rag` / `build` / `patterns` / `wolfram` / `sql` / `intent` / `fallback` / `parallel` / `nl` / `replay` / `mcp` / `skill` / `skill-agent` / `search` / `coder`
   - `bench/`：`grade` / `harness` / `bfcl` / `compose`
-  - `tests/`：`runner.lisp` + 18 个 `unit/*.cases.lisp` + `fixtures/`
+  - `tests/`：`runner.lisp` + 19 个 `unit/*.cases.lisp` + `fixtures/`
   - `examples/`：`mcp-add-server.lisp`（零依赖 stdio MCP 示例服务）
   - 入口脚本：`demo.lisp` / `showcase.lisp` / `repl.lisp` / `run-*.lisp`
 - live 路径接 `hiai-core` 的本地模型（OpenAI 兼容 `:8080`，KB/Skills/Wolfram/Models `:8100`），通过 `curl --data-binary @-` 管道传输并带超时与 RFC 8259 控制字符完整转义。
@@ -110,7 +111,7 @@ react / rag / plan-execute / build-agent / write-skill / search   ← agentic �
 需要 [hiai-core](../hiai-core) 在跑并加载了 chat 模型（代码模型如 `qwen-coder-next` / `qwen3-coder-30b` 最适合 `plan-execute` 与 SKILL 合成；`qwen-4` 同样已跨模型验证）。
 
 ```sh
-make test        # 确定性测试集 212/212（无需模型、无网络）
+make test        # 确定性测试集 246/246（无需模型、无网络）
 make ci          # 离线 CI 闸：test + replay（录制的 live agent 流离线复现，无网络）
 make showcase    # 全套玩法巡演：三原语 / 各 agent 模式 / 多语言 eval（可编辑各段）
 make demo        # 4 个快例：抽取 / 分类 / plan-execute / ReAct
@@ -134,6 +135,23 @@ make replay      # 离线复现录制的 live 流并断言一致（CI 用，无�
 make mcp         # MCP 外部 tool 源：连 stdio MCP server → 工具包成 ailisp tool → react
 make skill       # 真实领域 agent：写 Cadence SKILL（写 → lint → 跑样例 → 自愈）
 make search      # 搜索图层：write-skill（线性）vs best-first vs MCTS/UCT 三方对比 + search-answer（llm-judge）
+make code        # 两阶段合同驱动 EDA 编程 agent（先逐条协商签合同 → 再后台/定时履约验收并邮件回执）
+```
+
+### 合同驱动编程 Agent（`make code`）速览
+
+面向真实工程与 EDA 脚本任务（Python / Cadence SKILL `.il` 等），拆成两阶段：**阶段 1** 以只读工具探索工作区与 `hiai-core` 知识库，逐条确认需求与交付条款，输入 `/sign` 落盘 `<ws>/.ailisp-contract.lisp`；**阶段 2** 在工作区沙箱内自主编写/行号编辑/测试，强制执行 SLA 预算，通过独立验收门禁后生成回执并自动发信：
+
+```sh
+# 1. 交互式协商合同并立即履约
+make code WS=/tmp/my-eda-1 TASK="写一个 Python 脚本合并 CDL 网表里的串并联 MOS 器件"
+
+# 2. 定时/后台履约 + 预算上限 + 完成后 sendmail 邮件通知
+make code WS=/tmp/my-eda-1 CONTRACT=/tmp/my-eda-1/.ailisp-contract.lisp \
+          STEPS=20 WALL=600 BUDGET=40000 AT="23:00" DEADLINE="08:00" EMAIL=you@example.com BG=1
+
+# 3. 严格模式（卸载面向本地小模型的可拆卸兼容层 *coder-compat*）
+make code WS=/tmp/my-eda-1 CONTRACT=/tmp/my-eda-1/.ailisp-contract.lisp STRICT=1
 ```
 
 小试（`make repl` 里）：
@@ -167,3 +185,5 @@ ailisp 与 [Pel](https://arxiv.org/abs/2505.13453)（homoiconic LLM 编排语言
 > **已落地：Cadence SKILL 领域 agent（`src/skill.lisp` + `src/skill-agent.lisp`）** —— 在 CL 内实现了 Cadence SKILL 列表记法（自动规范化 `fn(a b)` C 风格调用）的读取器 + 行级括号诊断 linter + 沙箱解释器；`write-skill` 构成“合成 → lint → 样例执行 → 多轮 `:history` 精准诊断自愈”闭环，覆盖 `for`/`sprintf`/一元 `minus`/`quotient` 整除/提前闭合 `let` 等真实跨模型坑点。25 条单测，`make skill`。
 
 > **已落地：搜索图层（`src/search.lisp`）** —— 把线性重试轨迹提升为可导航的搜索树：`tree-search`（best-first / beam）与 `mcts`（UCT 探索-利用权衡）。不可变状态（`search-skill`）实现零成本瞬移；可变工作区状态（`search-build`）通过 `workspace-checkpoint` / `workspace-restore` 实现快照瞬移；无确定性验证器的开放任务（`search-answer`）通过 `llm-judge` + 记忆化分数驱动搜索。15 条单测，`make search`。
+
+> **已落地：两阶段合同驱动 EDA 编程 Agent（`src/coder.lisp` + `run-coder.lisp`）** —— 将“对话写代码”工程化为可签字、可治理、可异步交付的合同履约流：**阶段 1**（`negotiate-contract`）只读探索工作区 / `hiai-core` KB / `skill-lint`，逐条开放式确认并签署 `.ailisp-contract.lisp`（含交付物、验收命令、SLA 预算、生效/截止时间与联系邮箱）；**阶段 2**（`execute-contract`）在工作区路径沙箱内以 S-expr 工具集自主履约（支持断点预检、行尾空白容错与按行号区间编辑 `edit_file`、`;;; END` + `:stop` 回合边界、硬执行 `max_steps`/`max_wall_sec`/`max_tokens`/`write_scope`、独立验收门禁、后台定时守护 `BG=1` 与 `/usr/sbin/sendmail` 交付账单回执）。本地小模型适配垫片全部隔离于可拆卸兼容层 `*coder-compat*`（`STRICT=1` 一键卸载）。34 条单测，`make code`。

@@ -34,6 +34,7 @@
 | `search-skill` | **领域代码** | **搜索图**（Best-First / MCTS） | **不可变代码串节点**（零成本瞬移） | `skill-score` 确定性验证器打分 |
 | `search-build` | **代码** | **搜索图**（Best-First / MCTS） | **可变工作区快照**（checkpoint 瞬移） | `workspace-restore` + 样例打分 |
 | `search-answer` | 数据/文本 | **搜索图**（Best-First / MCTS） | 不可变候选文本 + 分数缓存 | `llm-judge` 概率评委打分 |
+| `code-agent` | **代码 + 原始块** | **两阶段**（协商签合同 → 迭代履约） | **工作区文件系统** + 合同/账单 | 路径沙箱 + SLA 门禁 + 独立验收 |
 
 > 读法：`react` 与 `build-agent` 同构（迭代细胞 + 代码模式 `b2s`），只差「状态模型」一维——前者状态是回灌进提示的文本执行历史，后者状态是会话里真实存在的函数定义（出门用 `unwind-protect` 干净还原）。`solve` 则把状态完全交给调用栈：**递归即分解，`max-depth` 即刹车**。而 `src/search.lisp` 进一步把单线轨迹升格为**可瞬移的搜索树**：状态不可变时（`search-skill`）节点瞬移零开销；状态可变时（`search-build`）靠 `workspace-checkpoint`/`workspace-restore` 显式瞬移；没有确定性验证器时（`search-answer`）退化为带记忆化的概率 `llm-judge`。
 
@@ -209,10 +210,10 @@ Common Lisp（宿主，函数式）+ Wolfram（符号数学，经 `hiai-core` `/
 
 ---
 
-## 11. 路线图与实证记录（M-1 → M9）
+## 11. 路线图与实证记录（M-1 → M10）
 
 - [x] **M-1 测试集前置** —— `tests/` 按 A 层确定性单测 + B 层录制回放/live 分层，详见 [`tests/README.md`](tests/README.md)。
-- [x] **M0 CL/SBCL 核心包 + OpenAI 兼容适配器 + 结构化校验/重试** —— `ailisp.asd` 涵盖全部 23 个 `src/` 模块（0 警告），`make repl` 自动切入 `:ailisp` 包与 `*ailisp-readtable*`。
+- [x] **M0 CL/SBCL 核心包 + OpenAI 兼容适配器 + 结构化校验/重试** —— `ailisp.asd` 涵盖全部 24 个 `src/` 模块（0 警告），`make repl` 自动切入 `:ailisp` 包与 `*ailisp-readtable*`。
 - [x] **M1 `ai`/`llm`/`chat` 三层 API + `*settings*` / `with-settings` + 活跃模型自动解析与 `temp > 0` 自动种子**。
 - [x] **M1.5 `:tools` / `:skills` + ReAct（tool-use = eval）** —— `src/agent.lisp`、`src/skills.lisp`，含空工具列表防呆与完整错误信息回灌。
 - [x] **M1.6 RAG（柱子②）** —— `src/rag.lisp` 接入 `hiai-core` `/kb/search` 与 `/kb/context`。
@@ -224,7 +225,7 @@ Common Lisp（宿主，函数式）+ Wolfram（符号数学，经 `hiai-core` `/
 - [x] **M7 单次工具调用基准（`bench/harness.lisp`、`bench/bfcl.lisp`）与 `record`/`replay` 离线 CI（`src/replay.lisp`）**：
   - 早期 gemma-12b/26b 全量 BFCL v3 simple（n=400）揭示：修正 token 口径为 completion tokens 并加入逗号=空白与单引号兜底后，s-expr 73–78% vs JSON 74–79%，证明单次调用上 s-expr ≈ JSON，破除“单次调用 s-expr 必省”的直觉偏见。
   - 后续公平性修复（`harness.lisp` 对称中性工具签名与类型占位符、`bfcl.lisp` 可选参数 `null` 公平对齐）：`make bench`（n=16）在 `qwen3-coder-30b` 与 `qwen-4` 上均达 s-expr 16/16 vs JSON 16/16（s-expr 省 ~35–37% token）；`make bfcl N=400` 保持跨模型可复现对比。
-  - `make ci` = 212/212 确定性单测 + 3/3 录制 live 流离线回放。
+  - `make ci` = 246/246 确定性单测 + 3/3 录制 live 流离线回放。
 - [x] **M8 组合性基准（`bench/compose.lisp`、`make compose`）**：
   - 19 题多步依赖 + 控制流任务（修复 JSON 侧布尔 `NIL` 返回 `"false"` 的公平性 bug 后）：代码模型 `plan-execute` 达 **17/19、平均 1.3 次调用、总计 650 token**；同模型 JSON 工具链仅 **7/19、平均 8.3 次调用、总计 14,366 token**。
   - 结论：代码合成的价值在多步组合与控制流上极其显著，但强依赖代码模型（推理模型在一次性合成复杂控制流时推理 token 易暴涨）。
@@ -232,6 +233,10 @@ Common Lisp（宿主，函数式）+ Wolfram（符号数学，经 `hiai-core` `/
   - MCP stdio 适配器（`src/mcp.lisp` + `examples/mcp-add-server.lisp`，7 条单测）；
   - Cadence SKILL 解释器/linter/自愈 agent（`src/skill.lisp` + `src/skill-agent.lisp`，支持 `fn(a b)` C 风格调用规范化、行级括号诊断、多轮 `:history` 自愈，25 条单测）；
   - 搜索图层（`src/search.lisp`：`tree-search`、`mcts`、`search-skill`、`search-build` checkpoint 瞬移、`search-answer` `llm-judge`，15 条单测）。
+- [x] **M10 两阶段合同驱动 EDA 编程 Agent（`src/coder.lisp`、`run-coder.lisp`、`make code`）**：
+  - 阶段 1（`negotiate-contract`）：只读工作区/`hiai-core` KB/SKILL lint 探索 + 逐条开放式需求确认 + 签署 `.ailisp-contract.lisp`（含路径防呆校验）；
+  - 阶段 2（`execute-contract`）：工作区路径沙箱、断点预检、行尾空白容错与按行号区间 `edit_file`、`;;; END` + 服务端 `:stop` 回合边界、硬执行 SLA（`max_steps`/`max_wall_sec`/`max_tokens`/`write_scope`）与履约账单、定时/后台守护（`BG=1`）与 `sendmail` 交付回执；
+  - 面向本地小模型的适配垫片隔离在可拆卸兼容层 `*coder-compat*`（`STRICT=1` 一键卸载），34 条确定性单测；已在本地 `qwen3-coder-next` 实盘完成 CDL 串并联 MOS 合并脚本（7 项交付物 + 9/9 单测 + 邮件回执，15 步 / 1,960 tokens / 44.7s）。
 - [ ] **后续规划**：远程 provider 适配器、BFCL parallel/multiple 类目、MCP HTTP/SSE 传输。
 
 ---

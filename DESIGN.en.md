@@ -35,6 +35,7 @@ The boundary between deterministic **symbolic code** and probabilistic **LLMs** 
 | `search-skill` | **Domain code** | **Search tree** (Best-First / MCTS) | **Immutable source string** (free teleport) | `skill-score` deterministic verifier |
 | `search-build` | **Code** | **Search tree** (Best-First / MCTS) | **Mutable workspace checkpoint** (restore teleport) | `workspace-restore` + example scoring |
 | `search-answer` | Data/text | **Search tree** (Best-First / MCTS) | Immutable text + memoized score cache | `llm-judge` probabilistic score |
+| `code-agent` | **Code + raw fences** | **Two-phase** (negotiate → iterated execution) | **Workspace filesystem** + contract/ledger | Path sandbox + SLA gates + independent verify |
 
 > Reading the table: `react` and `build-agent` are isomorphic (iterated cell + code-mode `b2s`), differing only in state model — `react` keeps a text transcript, while `build-agent` mutates live function definitions and cleans up via `unwind-protect`. `solve` delegates state entirely to the call stack: **recursion is decomposition, `max-depth` is the brake**. `src/search.lisp` promotes the linear trajectory into a **teleportable search graph**: immutable states (`search-skill`) teleport for free; mutable workspaces (`search-build`) teleport via `workspace-checkpoint`/`workspace-restore`; non-verifiable open tasks (`search-answer`) fall back to memoized probabilistic `llm-judge` scores.
 
@@ -209,10 +210,10 @@ Because **tool-use = `eval`** (§3), exposing tools means passing `tool` structs
 
 ---
 
-## 11. Roadmap & Empirical History (M-1 → M9)
+## 11. Roadmap & Empirical History (M-1 → M10)
 
 - [x] **M-1 Test-driven foundation** — `tests/` split into Layer A deterministic unit tests and Layer B replay/live evaluations (see [`tests/README.en.md`](tests/README.en.md)).
-- [x] **M0 CL/SBCL core package + OpenAI-compatible adapter + schema validate/retry** — `ailisp.asd` covers all 23 `src/` modules (0 warnings); `make repl` enters `:ailisp` with `*ailisp-readtable*`.
+- [x] **M0 CL/SBCL core package + OpenAI-compatible adapter + schema validate/retry** — `ailisp.asd` covers all 24 `src/` modules (0 warnings); `make repl` enters `:ailisp` with `*ailisp-readtable*`.
 - [x] **M1 `ai`/`llm`/`chat` API + `*settings*` / `with-settings` + active-model auto-resolution & positive-temp auto-seeding**.
 - [x] **M1.5 `:tools` / `:skills` + ReAct (`tool-use = eval`)** — `src/agent.lisp`, `src/skills.lisp`, with empty-tool guards and full error surfacing.
 - [x] **M1.6 RAG (Pillar 2)** — `src/rag.lisp` via `hiai-core` `/kb/search` and `/kb/context`.
@@ -224,7 +225,7 @@ Because **tool-use = `eval`** (§3), exposing tools means passing `tool` structs
 - [x] **M7 Single-call tool benchmarks (`bench/harness.lisp`, `bench/bfcl.lisp`) & offline `record`/`replay` CI (`src/replay.lisp`)**:
   - Full BFCL v3 simple (n=400) on Gemma-12B/26B (measuring completion tokens after adding comma-as-whitespace and single-quote string fallback) showed s-expr 73–78% vs JSON 74–79% — honestly refuting the naive "s-expr always wins on single calls" intuition.
   - After fairness fixes (`harness.lisp` symmetric neutral signatures & type placeholders, `bfcl.lisp` optional `null` handling): `make bench` (n=16) hits **16/16 vs 16/16** on both `qwen3-coder-30b` and `qwen-4` (s-expr saving ~35–37% tokens), and `make bfcl N=400` provides reproducible cross-model comparisons.
-  - `make ci` = 212/212 deterministic unit tests + 3/3 offline replay flows.
+  - `make ci` = 246/246 deterministic unit tests + 3/3 offline replay flows.
 - [x] **M8 Composability benchmark (`bench/compose.lisp`, `make compose`)**:
   - 19 multi-step + control-flow tasks (after fixing JSON-chain boolean `NIL` → `"false"` fairness): on coder models, `plan-execute` achieves **17/19 in 1.3 avg calls and 650 total tokens** vs JSON-chain's **7/19 in 8.3 avg calls and 14,366 total tokens**.
   - Takeaway: compositional code synthesis wins decisively on multi-step control flow when paired with a fluent code model, whereas heavy reasoning models burn excessive reasoning tokens on one-shot synthesis.
@@ -232,6 +233,10 @@ Because **tool-use = `eval`** (§3), exposing tools means passing `tool` structs
   - MCP stdio adapter (`src/mcp.lisp` + `examples/mcp-add-server.lisp`, 7 unit tests);
   - Cadence SKILL interpreter/linter/agent (`src/skill.lisp` + `src/skill-agent.lisp`, C-style `fn(a b)` normalization, line-pinpointing parenthesis diagnostics, multi-turn `:history` repair, 25 unit tests);
   - Search-graph layer (`src/search.lisp`: `tree-search`, `mcts`, `search-skill`, `search-build` checkpoint teleport, `search-answer` `llm-judge`, 15 unit tests).
+- [x] **M10 Two-phase contract-driven EDA coding agent (`src/coder.lisp`, `run-coder.lisp`, `make code`)**:
+  - Phase 1 (`negotiate-contract`): read-only workspace / `hiai-core` KB / SKILL lint inspection, open-ended one-question-at-a-time clarification, and signed `.ailisp-contract.lisp` (with acceptance path validation);
+  - Phase 2 (`execute-contract`): workspace path sandbox, resume pre-check, trailing-whitespace-tolerant & line-range `edit_file`, explicit `;;; END` + server-side `:stop` turn boundaries, hard-enforced SLA (`max_steps`/`max_wall_sec`/`max_tokens`/`write_scope`) with settlement ledger, scheduled/background runner (`BG=1`), and `sendmail` delivery receipts;
+  - Local-model workarounds isolated in a detachable `*coder-compat*` layer (`STRICT=1`), 34 deterministic unit tests; live-verified on local `qwen3-coder-next` (CDL series/parallel MOS merger: 7 deliverables + 9/9 unit tests + email receipt in 15 steps / 1,960 tokens / 44.7s).
 - [ ] **Next**: remote provider adapters, BFCL parallel/multiple categories, MCP HTTP/SSE transport.
 
 ---

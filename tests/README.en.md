@@ -10,7 +10,7 @@ Goal: **prove the 4 core pillars with deterministic unit tests, offline replay, 
 
 | Tier | Scope | Pass Criterion | Needs Model / Network? |
 |---|---|---|---|
-| **Layer A: Deterministic Unit Tests** | `safe-eval` sandbox, schema validation/retry, readtable/JSON/model resolution, `repel` condition recovery, `fallback`/`intent`/`nl`/`parallel`, MCP adapter, SKILL interpreter/linter/self-heal, `tree-search`/`mcts` & graders | **100% exact pass** (`212/212`, pure functions / static checks / `mock-model`) | No (plain SBCL) |
+| **Layer A: Deterministic Unit Tests** | `safe-eval` sandbox, schema validation/retry, readtable/JSON/model resolution, `repel` condition recovery, `fallback`/`intent`/`nl`/`parallel`, MCP adapter, SKILL interpreter/linter/self-heal, `tree-search`/`mcts` & graders, contract-driven coding agent (sandbox/SLA/schedule/email/line-range edits) | **100% exact pass** (`246/246`, pure functions / static checks / `mock-model`) | No (plain SBCL) |
 | **Layer B: Offline Replay & Live Benchmarks** | Recorded live agent flows via `record`/`replay`, live agent/RAG/SKILL/search scripts, BFCL v3 and composability head-to-head benchmarks | Offline replay **3/3 exact reproduction**; live/benchmarks report accuracy, calls, tokens, and latency | Replay: No; Live/Bench: `hiai-core` |
 
 > Core rule: **anything verifiable mechanically (sandbox, schema, restarts, search graph, protocol codecs, graders) lives in Layer A with zero model dependency.** Live model behavior is frozen into CI via `record/replay` and measured cross-model via benchmarks.
@@ -19,7 +19,7 @@ Goal: **prove the 4 core pillars with deterministic unit tests, offline replay, 
 
 ## Determinism Strategy (Taming LLM Nondeterminism)
 
-- **Offline CI gate (`make ci`)**: runs `make test` (212 deterministic unit tests) + `make replay` (3 recorded live flows reproduced offline), zero network, completes in seconds.
+- **Offline CI gate (`make ci`)**: runs `make test` (246 deterministic unit tests) + `make replay` (3 recorded live flows reproduced offline), zero network, completes in seconds.
 - **Record / Replay (`src/replay.lisp`)**: intercepts at the polymorphic `chat` boundary; `record-model` saves `(request → response)` pairs keyed by `(messages + params)` into `tests/fixtures/*.lisp`, and `replay-model` replays them in order offline (order-independent across keys, preserves retries).
 - **Benchmark fairness standards**:
   - `make bench` (n=16): symmetric format-neutral tool signatures and type placeholders across s-expr and JSON (`temp 0`).
@@ -28,14 +28,14 @@ Goal: **prove the 4 core pillars with deterministic unit tests, offline replay, 
 
 ---
 
-## Layout & The 18 Deterministic Testsets (212 Cases Total)
+## Layout & The 19 Deterministic Testsets (246 Cases Total)
 
 ```text
 tests/
   README.md                  ← Chinese test suite overview
   README.en.md               ← This file
   runner.lisp                ← Unified test runner (run-all / deftestset)
-  unit/                      ← Layer A deterministic unit tests (18 files, 212 cases)
+  unit/                      ← Layer A deterministic unit tests (19 files, 246 cases)
   fixtures/                  ← Layer B record/replay fixtures (3 recorded live flows)
     react-weather.lisp       ← End-to-end ReAct tool-calling flow
     build-ssq.lisp           ← End-to-end incremental build-agent flow (result = 1794)
@@ -47,6 +47,7 @@ tests/
 | Testset File | Cases | Covered Modules & Assertions |
 |---|---:|---|
 | `safe_eval.cases.lisp` | 34 | **Pillar 1**: whitelisted tools, unauthorized/dangerous denial, `lambda` `&optional`/`&key`/`&aux` init-form escape blocking, `quote`/dotted-pair/vector smuggled-fn blocking, malformed/cyclic list guards, host special-var blocking, `:cl`-only builtins, Lisp-1 bare HOF promotion, timeouts, and `:cost-per-call` budgets |
+| `coder.cases.lisp` | 34 | Two-phase contract-driven EDA coding agent: workspace path-escape guards, raw/4-backtick/truncated fence handling, `*coder-readtable*` & detachable `--strict` compat layer, contract roundtrip/validation & fake `cd /workspace` guard, Phase 1 negotiation & Phase 2 self-healing verification, `write_scope`/token/wall-time/deadline SLA enforcement, resume pre-check, `read_file` kwargs, trailing-whitespace & line-range `edit_file`, multi-match line numbers, `;;; END` turn boundary, delivery receipt & mailer hook |
 | `eval.cases.lisp` | 28 | `{}` map evaluation, `*settings*` / `with-settings` deep merge, `s2b`/`b2s`, vote/reflect/multi-agent/Wolfram/solve, `*ailisp-data-readtable*` blocking `#L`, RFC 8259 JSON escaping, MCP notification skipping, SQL comment/string guard, `<think>` stripping, `%pick-model-id` active-model resolution, `%openai-params` positive-temp auto-seeding |
 | `skill.cases.lisp` | 25 | Cadence SKILL evaluator (recursion/loops/lists/strings/operator aliases), unary `minus` & `sprintf` dest diagnostics, C-style `fn(a b)` normalization, line-pinpointing parenthesis diagnostics (early-closed `let`), skipping prose parens before code, preserving trailing unmatched `)`, mock self-heal loop |
 | `search.cases.lisp` | 15 | `tree-search` (best-first / beam), `mcts` (UCT), `search-skill` teleport & partial-score retention, `workspace-checkpoint`/`workspace-restore` mutable-state teleport, `search-build`, `llm-judge` normalization, and `search-answer` |
@@ -64,7 +65,7 @@ tests/
 | `params.cases.lisp` | 5 | `:params :auto` policy: `temp 0` for schema/tools, `0.7` for creative EN/ZH prompts, `0.2` default |
 | `replay.cases.lisp` | 4 | `record-model` / `replay-model` round-trips (single tool, multi tool, immediate done) and missing-fixture detection |
 | `rag.cases.lisp` | 3 | **Pillar 2**: `hiai-core` `/kb/search` JSON hit parsing (ordered multi-hit, empty, single-hit) |
-| **Total** | **212** | **100% pure SBCL offline, `make test` passes 212/212** |
+| **Total** | **246** | **100% pure SBCL offline, `make test` passes 246/246** |
 
 ---
 
@@ -72,7 +73,7 @@ tests/
 
 ```sh
 # Offline CI (no model, no network)
-make test            # Run all 18 unit testsets (212/212)
+make test            # Run all 19 unit testsets (246/246)
 make replay          # Reproduce all 3 recorded live flows in tests/fixtures/ offline
 make ci              # test + replay (default CI gate)
 
@@ -85,6 +86,7 @@ make sql             # SQLite read-only query agent
 make mcp             # MCP stdio subprocess + ReAct
 make skill           # Cadence SKILL domain self-healing agent
 make search          # write-skill vs best-first vs MCTS/UCT + llm-judge
+make code            # Two-phase contract-driven EDA coding agent (WS=/TASK=/CONTRACT=/BG=1/EMAIL= etc.)
 make record          # Re-record live flows into tests/fixtures/
 
 # Cross-model benchmarks (requires local hiai-core running)

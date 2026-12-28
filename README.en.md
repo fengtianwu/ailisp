@@ -45,6 +45,7 @@ Every named agent pattern is a composition of the same cell `b2s ∘ llm ∘ s2b
 | Recursive divide-and-conquer | **Recursion** (depth-bounded) | `solve` (`src/patterns.lisp`) |
 | Domain code self-healing agent | Synthesize → lint → sandbox run → multi-turn repair | `write-skill` (`src/skill-agent.lisp`) |
 | Search graph (Best-First / MCTS) | Promote trajectory to a navigable search tree + verifier/judge score | `tree-search` / `mcts` / `search-skill` / `search-build` / `search-answer` (`src/search.lisp`) |
+| Contract-driven EDA coding agent | Two-phase: interactive read-only negotiation → sandboxed execution (SLA, line-range edits, verify gate, email receipt) | `code-agent` / `negotiate-contract` / `execute-contract` (`src/coder.lisp`) |
 
 > **Key takeaway: multi-agent / hierarchical / divide-and-conquer orchestration needs zero frameworks** — a "sub-agent" is just an `llm` function, "multi-agent" is `llm` functions calling each other, and recursion brakes are `safe-eval`'s budget/depth limits. Roughly 80% of typical AI frameworks just reinvent language primitives (composition, closures, `eval`); ailisp evaporates that 80% and focuses engineering effort on the 4 hard pillars.
 
@@ -85,11 +86,11 @@ react / rag / plan-execute / build-agent / write-skill / search   ← agentic or
 
 ## Current Status
 
-- **`make test`: 212/212 passing** (18 unit testsets, pure SBCL, no network, deterministic); **`make ci`** = `test` + `replay` (3 recorded live agent flows reproduced offline, zero network); `ailisp.asd` loads all 23 `src/` modules with **0 compiler warnings**.
+- **`make test`: 246/246 passing** (19 unit testsets, pure SBCL, no network, deterministic); **`make ci`** = `test` + `replay` (3 recorded live agent flows reproduced offline, zero network); `ailisp.asd` loads all 24 `src/` modules with **0 compiler warnings**.
 - Layout:
-  - `src/`: `package` / `reader` / `schema` / `model` / `skills` / `ai` / `safe-eval` / `agent` / `repel` / `rag` / `build` / `patterns` / `wolfram` / `sql` / `intent` / `fallback` / `parallel` / `nl` / `replay` / `mcp` / `skill` / `skill-agent` / `search`
+  - `src/`: `package` / `reader` / `schema` / `model` / `skills` / `ai` / `safe-eval` / `agent` / `repel` / `rag` / `build` / `patterns` / `wolfram` / `sql` / `intent` / `fallback` / `parallel` / `nl` / `replay` / `mcp` / `skill` / `skill-agent` / `search` / `coder`
   - `bench/`: `grade` / `harness` / `bfcl` / `compose`
-  - `tests/`: `runner.lisp` + 18 `unit/*.cases.lisp` + `fixtures/`
+  - `tests/`: `runner.lisp` + 19 `unit/*.cases.lisp` + `fixtures/`
   - `examples/`: `mcp-add-server.lisp` (zero-dependency stdio MCP sample server)
   - Entry scripts: `demo.lisp` / `showcase.lisp` / `repl.lisp` / `run-*.lisp`
 - Live path connects to `hiai-core`'s local OpenAI-compatible server (`:8080`) and KB/Skills/Wolfram/Models service (`:8100`), piping JSON over `curl --data-binary @-` with timeouts and full RFC 8259 control-character escaping.
@@ -110,7 +111,7 @@ The point of benchmarking is **letting data correct design intuition** (unlike P
 Requires [hiai-core](../hiai-core) running with a chat model loaded (code models such as `qwen-coder-next` / `qwen3-coder-30b` shine on `plan-execute` and SKILL synthesis; `qwen-4` is also cross-model verified).
 
 ```sh
-make test        # Deterministic test suite 212/212 (no model, no network)
+make test        # Deterministic test suite 246/246 (no model, no network)
 make ci          # Offline CI gate: test + replay (reproduces recorded live flows, no network)
 make showcase    # Full guided tour: 3 primitives / agent patterns / multi-language eval
 make demo        # 4 quick demos: extraction / classification / plan-execute / ReAct
@@ -134,6 +135,23 @@ make replay      # Replay recorded flows offline and assert identical results (C
 make mcp         # MCP external tool source: stdio MCP server -> ailisp tools -> react
 make skill       # Real domain agent: Cadence SKILL authoring (write -> lint -> run -> repair)
 make search      # Search graph: write-skill vs best-first vs MCTS/UCT + search-answer (llm-judge)
+make code        # Two-phase contract-driven EDA coding agent (negotiate -> scheduled/bg execute & email receipt)
+```
+
+### Contract-Driven Coding Agent (`make code`)
+
+Designed for real engineering & EDA scripting tasks (Python, Cadence SKILL `.il`, etc.), split into two phases: **Phase 1** inspects the workspace and `hiai-core` KB read-only, clarifies requirements one question at a time, and persists `<ws>/.ailisp-contract.lisp` on `/sign`; **Phase 2** executes autonomously inside a workspace path sandbox with enforced SLA limits, independent verification gates, and delivery receipts:
+
+```sh
+# 1. Interactive contract negotiation followed by immediate execution
+make code WS=/tmp/my-eda-1 TASK="Write a Python script to merge series/parallel MOS devices in a CDL netlist"
+
+# 2. Scheduled/background execution with SLA caps + sendmail delivery receipt
+make code WS=/tmp/my-eda-1 CONTRACT=/tmp/my-eda-1/.ailisp-contract.lisp \
+          STEPS=20 WALL=600 BUDGET=40000 AT="23:00" DEADLINE="08:00" EMAIL=you@example.com BG=1
+
+# 3. Strict mode (detaches the *coder-compat* local-model shim layer)
+make code WS=/tmp/my-eda-1 CONTRACT=/tmp/my-eda-1/.ailisp-contract.lisp STRICT=1
 ```
 
 Try it inside `make repl`:
@@ -167,3 +185,5 @@ ailisp shares roots with [Pel](https://arxiv.org/abs/2505.13453) (homoiconic LLM
 > **Landed: Cadence SKILL domain agent (`src/skill.lisp` + `src/skill-agent.lisp`)** — implements a Cadence SKILL list-notation reader (transparently normalizing C-style `fn(a b)` calls), line-pinpointing parenthesis linter, and sandboxed evaluator in CL. `write-skill` runs a synthesize → lint → sandbox test → multi-turn `:history` repair loop with targeted diagnostics for `for`, `sprintf`, unary `minus`, integer `quotient`, and early-closed `let` scopes. 25 unit tests, `make skill`.
 
 > **Landed: Search-graph layer (`src/search.lisp`)** — promotes linear retry trajectories into navigable search trees: `tree-search` (best-first / beam) and `mcts` (UCT explore/exploit). Immutable states (`search-skill`) teleport for free; mutable workspaces (`search-build`) teleport via `workspace-checkpoint` / `workspace-restore`; non-verifiable open tasks (`search-answer`) use memoized `llm-judge` scores. 15 unit tests, `make search`.
+
+> **Landed: Two-phase contract-driven EDA coding agent (`src/coder.lisp` + `run-coder.lisp`)** — turns conversational coding into a governed, auditable delivery workflow. **Phase 1** (`negotiate-contract`) inspects the workspace, `hiai-core` KB, and `skill-lint` read-only, clarifies requirements one open-ended question at a time, and signs `.ailisp-contract.lisp` (deliverables, acceptance commands, SLA budgets, schedule, and contact email). **Phase 2** (`execute-contract`) runs autonomously inside a workspace path sandbox via S-expr tools featuring resume pre-checks, trailing-whitespace-tolerant & line-range `edit_file`, explicit `;;; END` + server-side `:stop` turn boundaries, hard-enforced SLA caps (`max_steps`/`max_wall_sec`/`max_tokens`/`write_scope`), independent verification gates, detached scheduled/background execution (`BG=1`), and `/usr/sbin/sendmail` settlement ledgers. Local-model workarounds live in a detachable compatibility layer `*coder-compat*` (disabled with `STRICT=1`). 34 unit tests, `make code`.
